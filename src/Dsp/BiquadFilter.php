@@ -55,6 +55,25 @@ final class BiquadFilter
         $this->setCoefficients($b0 / $a0, $b1 / $a0, $b2 / $a0, $a1 / $a0, $a2 / $a0);
     }
 
+    public function configureLowPass(int $sampleRateHz, float $freqHz, float $q = 0.7071067811865476): void
+    {
+        $sr = max(8_000.0, (float) $sampleRateHz);
+        $f0 = max(20.0, min($sr * 0.45, $freqHz));
+        $qSafe = max(0.1, min(18.0, $q));
+        $w0 = 2.0 * M_PI * $f0 / $sr;
+        $cosW0 = cos($w0);
+        $alpha = sin($w0) / (2.0 * $qSafe);
+
+        $b0 = (1.0 - $cosW0) / 2.0;
+        $b1 = 1.0 - $cosW0;
+        $b2 = (1.0 - $cosW0) / 2.0;
+        $a0 = 1.0 + $alpha;
+        $a1 = -2.0 * $cosW0;
+        $a2 = 1.0 - $alpha;
+
+        $this->setCoefficients($b0 / $a0, $b1 / $a0, $b2 / $a0, $a1 / $a0, $a2 / $a0);
+    }
+
     public function configureLowShelf(int $sampleRateHz, float $freqHz, float $gainDb, float $slope = 1.0): void
     {
         $sr = max(8_000.0, (float) $sampleRateHz);
@@ -123,6 +142,14 @@ final class BiquadFilter
     {
         $f = new self();
         $f->configureHighPass($sampleRateHz, $freqHz, $q);
+
+        return $f;
+    }
+
+    public static function lowPass(int $sampleRateHz, float $freqHz, float $q = 0.7071067811865476): self
+    {
+        $f = new self();
+        $f->configureLowPass($sampleRateHz, $freqHz, $q);
 
         return $f;
     }
