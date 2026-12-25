@@ -59,6 +59,13 @@ inline constexpr std::string_view kCmdCreateVirtual = "CREATE_VIRTUAL";
 inline constexpr std::string_view kCmdReadPcm = "READ_PCM";
 inline constexpr std::string_view kCmdWritePcm = "WRITE_PCM";
 inline constexpr std::string_view kCmdMeters = "METERS";
+inline constexpr std::string_view kCmdSyncMixer = "SYNC_MIXER";
+inline constexpr std::string_view kCmdMixerStart = "MIXER_START";
+inline constexpr std::string_view kCmdMixerStop = "MIXER_STOP";
+inline constexpr std::string_view kCmdMixerMeters = "MIXER_METERS";
+inline constexpr std::string_view kCmdMixerPanic = "MIXER_PANIC";
+inline constexpr std::string_view kCmdReadBus = "READ_BUS";
+inline constexpr std::string_view kCmdApps = "APPS";
 inline constexpr std::string_view kCmdQuit = "QUIT";
 
 inline constexpr std::string_view kReplyOkPrefix = "OK ";
@@ -973,6 +980,58 @@ inline std::string meterToJson(const MeterSnapshot& m) {
     return out;
 }
 
+struct StereoMeterSnapshot {
+    double peakLeftDb = kMinDb;
+    double peakRightDb = kMinDb;
+    double peakDb = kMinDb;
+    double rmsDb = kMinDb;
+    bool clipping = false;
+};
+
+inline StereoMeterSnapshot measureInterleavedStereoFloat(const float* data, size_t frames) {
+    StereoMeterSnapshot m{};
+    if (!data || frames == 0) {
+        return m;
+    }
+    double peakL = 0.0;
+    double peakR = 0.0;
+    double sumSq = 0.0;
+    for (size_t i = 0; i < frames; ++i) {
+        const double l = std::isfinite(data[i * 2]) ? static_cast<double>(data[i * 2]) : 0.0;
+        const double r = std::isfinite(data[i * 2 + 1]) ? static_cast<double>(data[i * 2 + 1]) : 0.0;
+        const double al = std::abs(l);
+        const double ar = std::abs(r);
+        if (al > peakL) peakL = al;
+        if (ar > peakR) peakR = ar;
+        sumSq += l * l + r * r;
+    }
+    const double peak = std::max(peakL, peakR);
+    const double rms = std::sqrt(sumSq / static_cast<double>(frames * 2));
+    m.peakLeftDb = linearToDb(peakL);
+    m.peakRightDb = linearToDb(peakR);
+    m.peakDb = linearToDb(peak);
+    m.rmsDb = linearToDb(rms);
+    m.clipping = (peak >= kClipThresholdLinear);
+    return m;
+}
+
+inline std::string stereoMeterToJson(const StereoMeterSnapshot& m) {
+    std::string out;
+    out.reserve(144);
+    out += "{\"peak_db\":";
+    out += formatDouble(m.peakDb, 2);
+    out += ",\"peak_left_db\":";
+    out += formatDouble(m.peakLeftDb, 2);
+    out += ",\"peak_right_db\":";
+    out += formatDouble(m.peakRightDb, 2);
+    out += ",\"rms_db\":";
+    out += formatDouble(m.rmsDb, 2);
+    out += ",\"clipping\":";
+    out += (m.clipping ? "true" : "false");
+    out += "}";
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Thread-safe PCM S16LE ring buffer for virtual / dry-run audio devices
 // ---------------------------------------------------------------------------
@@ -1106,7 +1165,15 @@ inline std::string classifyAudioDeviceKind(
         containsBoundedToken(lower, "vac") ||
         lower.find("null_sink") != std::string::npos ||
         lower.find("null-sink") != std::string::npos ||
-        lower.find("dummy") != std::string::npos;
+        lower.find("dummy") != std::string::npos ||
+        lower.find("rode unify") != std::string::npos ||
+        lower.find("r\xc3\xb8" "de unify") != std::string::npos ||
+        lower.find("r\xc3\x98" "de unify") != std::string::npos ||
+        lower.find("steam streaming") != std::string::npos ||
+        lower.find("oculus virtual") != std::string::npos ||
+        lower.find("wave link") != std::string::npos ||
+        lower.find("steelseries sonar") != std::string::npos ||
+        lower.find("elgato") != std::string::npos;
 
     outIsVirtual = matchesVirtual || direction == "duplex" || direction == "virtual";
 

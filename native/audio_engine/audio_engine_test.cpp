@@ -1,9 +1,11 @@
 #include "audio_engine_protocol.h"
+#include "realtime_mixer.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -349,6 +351,355 @@ void testRingBufferClassifierAndHelpers() {
     CHECK(dj.find("\"metadata\":{\"is_virtual\":true}") != std::string::npos);
 }
 
+void testStereoMetersAndVirtualClassifier() {
+    std::vector<float> silent(480 * 2, 0.0f);
+    const StereoMeterSnapshot ms = measureInterleavedStereoFloat(silent.data(), 480);
+    CHECK(ms.peakLeftDb == kMinDb);
+    CHECK(ms.peakRightDb == kMinDb);
+    CHECK(ms.peakDb == kMinDb);
+    CHECK(ms.rmsDb == kMinDb);
+    CHECK(!ms.clipping);
+
+    // Asymmetric stereo: L = 0.5 (-6.02 dB), R = 0.125 (-18.06 dB)
+    std::vector<float> asym(480 * 2, 0.0f);
+    for (size_t i = 0; i < 480; ++i) {
+        asym[i * 2] = 0.5f;
+        asym[i * 2 + 1] = 0.125f;
+    }
+    const StereoMeterSnapshot ma = measureInterleavedStereoFloat(asym.data(), 480);
+    CHECK(std::abs(ma.peakLeftDb - (-6.02)) < 0.05);
+    CHECK(std::abs(ma.peakRightDb - (-18.06)) < 0.05);
+    CHECK(std::abs(ma.peakDb - (-6.02)) < 0.05);
+    CHECK(!ma.clipping);
+
+    const std::string sj = stereoMeterToJson(ma);
+    CHECK(sj.find("\"peak_db\":") != std::string::npos);
+    CHECK(sj.find("\"peak_left_db\":") != std::string::npos);
+    CHECK(sj.find("\"peak_right_db\":") != std::string::npos);
+    CHECK(sj.find("\"rms_db\":") != std::string::npos);
+    CHECK(sj.find("\"clipping\":false") != std::string::npos);
+
+    // Clipping detection on R channel only
+    asym[1] = 1.0f;
+    const StereoMeterSnapshot mc = measureInterleavedStereoFloat(asym.data(), 480);
+    CHECK(mc.clipping);
+
+    // Virtual routing app classification
+    bool isVirt = false;
+    CHECK(classifyAudioDeviceKind("R\xc3\x98" "DE UNIFY Game", "render", isVirt) == "virtual_output");
+    CHECK(isVirt);
+    isVirt = false;
+    CHECK(classifyAudioDeviceKind("r\xc3\xb8" "de unify Chat", "capture", isVirt) == "virtual_input");
+    CHECK(isVirt);
+    isVirt = false;
+    CHECK(classifyAudioDeviceKind("RODE UNIFY System", "render", isVirt) == "virtual_output");
+    CHECK(isVirt);
+    isVirt = false;
+    CHECK(classifyAudioDeviceKind("Steam Streaming Speakers", "render", isVirt) == "virtual_output");
+    CHECK(isVirt);
+    isVirt = false;
+    CHECK(classifyAudioDeviceKind("Oculus Virtual Audio Device", "render", isVirt) == "virtual_output");
+    CHECK(isVirt);
+    isVirt = false;
+    CHECK(classifyAudioDeviceKind("Wave Link System", "render", isVirt) == "virtual_output");
+    CHECK(isVirt);
+    isVirt = false;
+    CHECK(classifyAudioDeviceKind("SteelSeries Sonar - Gaming", "render", isVirt) == "virtual_output");
+    CHECK(isVirt);
+    isVirt = false;
+    CHECK(classifyAudioDeviceKind("Elgato Wave:3", "capture", isVirt) == "virtual_input");
+    CHECK(isVirt);
+}
+
+void testParseMixerConfigJson() {
+    // Matches PHP AudioMixerEngine::exportSnapshot() shape verbatim.
+    const std::string snapshot = R"JSON({
+        "peer_id": "node-1",
+        "sample_rate_hz": 48000,
+        "block_size_frames": 480,
+        "master_muted": false,
+        "active_scene": "live",
+        "strips": [
+            {
+                "channel_id": "IN1",
+                "label": "Mic \"Main\" \u0041",
+                "role": "hardware_input",
+                "source_device_id": "wasapi:capture:mic-1",
+                "gain_db": -3.5,
+                "pan": -0.25,
+                "muted": false,
+                "solo": false,
+                "mono": true,
+                "dsp": {
+                    "hpf_enabled": true,
+                    "hpf_hz": 120.0,
+                    "gate_enabled": true,
+                    "gate_threshold_db": -40.0,
+                    "gate_attack_ms": 4.0,
+                    "gate_release_ms": 110.0,
+                    "eq_enabled": true,
+                    "low_gain_db": -2.0,
+                    "mid_gain_db": 1.5,
+                    "mid_freq_hz": 1200.0,
+                    "mid_q": 1.4,
+                    "high_gain_db": 3.0,
+                    "comp_enabled": true,
+                    "comp_threshold_db": -16.0,
+                    "comp_ratio": 4.0,
+                    "comp_attack_ms": 8.0,
+                    "comp_release_ms": 90.0,
+                    "comp_makeup_db": 2.0,
+                    "limiter_enabled": true,
+                    "limiter_ceiling_db": -1.5
+                }
+            }
+        ],
+        "buses": [
+            {
+                "bus_id": "B2",
+                "label": "Chat Mix",
+                "role": "virtual_bus",
+                "output_device_id": null,
+                "gain_db": 0.0,
+                "pan": 0.0,
+                "muted": false,
+                "solo": false,
+                "mono": false,
+                "limiter_enabled": true,
+                "mix_minus_exclude_strip_id": "IN1",
+                "dsp": {"limiter_ceiling_db": -1.0}
+            }
+        ],
+        "matrix": [
+            {"strip_id": "IN1", "bus_id": "B2", "enabled": true, "send_gain_db": -6.0, "pre_fader": true}
+        ]
+    })JSON";
+
+    MixerConfig cfg;
+    std::string err;
+    CHECK(parseMixerConfigJson(snapshot, cfg, &err));
+    CHECK(cfg.sampleRateHz == 48000);
+    CHECK(cfg.blockSizeFrames == 480);
+    CHECK(!cfg.masterMuted);
+    CHECK(cfg.strips.size() == 1);
+    CHECK(cfg.strips[0].channelId == "IN1");
+    CHECK(cfg.strips[0].sourceDeviceId == "wasapi:capture:mic-1");
+    CHECK(std::abs(cfg.strips[0].gainDb - (-3.5)) < 1e-6);
+    CHECK(std::abs(cfg.strips[0].pan - (-0.25)) < 1e-6);
+    CHECK(cfg.strips[0].mono);
+    CHECK(cfg.strips[0].dsp.hpfEnabled && std::abs(cfg.strips[0].dsp.hpfHz - 120.0) < 1e-6);
+    CHECK(cfg.strips[0].dsp.gateEnabled && std::abs(cfg.strips[0].dsp.gateThresholdDb - (-40.0)) < 1e-6);
+    CHECK(cfg.strips[0].dsp.eqEnabled && std::abs(cfg.strips[0].dsp.highGainDb - 3.0) < 1e-6);
+    CHECK(cfg.strips[0].dsp.compEnabled && std::abs(cfg.strips[0].dsp.compRatio - 4.0) < 1e-6);
+    CHECK(cfg.strips[0].dsp.limiterEnabled && std::abs(cfg.strips[0].dsp.limiterCeilingDb - (-1.5)) < 1e-6);
+    CHECK(cfg.buses.size() == 1);
+    CHECK(cfg.buses[0].busId == "B2");
+    CHECK(cfg.buses[0].outputDeviceId.empty());
+    CHECK(cfg.buses[0].limiterEnabled);
+    CHECK(cfg.buses[0].mixMinusExcludeStripId == "IN1");
+    CHECK(cfg.routes.size() == 1);
+    CHECK(cfg.routes[0].stripId == "IN1" && cfg.routes[0].busId == "B2");
+    CHECK(cfg.routes[0].enabled && cfg.routes[0].preFader);
+    CHECK(std::abs(cfg.routes[0].sendGainDb - (-6.0)) < 1e-6);
+
+    // Alias keys: inputs, routes, strip_id inside strip
+    const std::string aliasJson =
+        R"({"inputs":[{"strip_id":"S1","source_device_id":"sim:input:mic"}],"buses":[{"bus_id":"A1"}],"routes":[{"strip_id":"S1","bus_id":"A1","enabled":true}]})";
+    MixerConfig aliasCfg;
+    CHECK(parseMixerConfigJson(aliasJson, aliasCfg, &err));
+    CHECK(aliasCfg.strips.size() == 1 && aliasCfg.strips[0].channelId == "S1");
+    CHECK(aliasCfg.routes.size() == 1 && aliasCfg.routes[0].stripId == "S1");
+
+    // Malformed rejections
+    CHECK(!parseMixerConfigJson("", cfg, &err));
+    CHECK(!parseMixerConfigJson("[]", cfg, &err));
+    CHECK(!parseMixerConfigJson("{", cfg, &err));
+    CHECK(!parseMixerConfigJson("{} garbage", cfg, &err));
+    CHECK(!parseMixerConfigJson("{\"strips\":{}}", cfg, &err));
+    CHECK(!parseMixerConfigJson("{\"sample_rate_hz\":01}", cfg, &err));
+    CHECK(!parseMixerConfigJson("{\"sample_rate_hz\":+48000}", cfg, &err));
+    CHECK(!parseMixerConfigJson("{\"sample_rate_hz\":48.}", cfg, &err));
+    CHECK(!parseMixerConfigJson("{\"master_muted\":\"yes\"}", cfg, &err));
+    CHECK(!parseMixerConfigJson("{\"strips\":[{\"channel_id\":\"bad\\q\"}]}", cfg, &err));
+
+    // Oversized rejection (> 256 KiB)
+    std::string huge(kMaxMixerJsonBytes + 16, ' ');
+    huge[0] = '{';
+    huge.back() = '}';
+    CHECK(!parseMixerConfigJson(huge, cfg, &err));
+
+    // Depth limit rejection (> 16 nested containers)
+    std::string deep = "{\"a\":";
+    for (int i = 0; i < 18; ++i) deep.push_back('[');
+    for (int i = 0; i < 18; ++i) deep.push_back(']');
+    deep.push_back('}');
+    CHECK(!parseMixerConfigJson(deep, cfg, &err));
+}
+
+void testRealtimeMixerDspRoutingAndGuards() {
+    constexpr size_t kFrames = 480;
+    std::vector<float> sine(kFrames * 2, 0.0f);
+    for (size_t i = 0; i < kFrames; ++i) {
+        const float v = static_cast<float>(0.25 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / 48000.0));
+        sine[i * 2] = v;
+        sine[i * 2 + 1] = v;
+    }
+
+    // 1. Unity center pan, hard-left pan, Mix-Minus, and feedback-loop guard
+    MixerConfig cfg;
+    cfg.sampleRateHz = 48000;
+    cfg.blockSizeFrames = kFrames;
+
+    StripConfig sCenter{};
+    sCenter.channelId = "S1";
+    sCenter.sourceDeviceId = "sim:input:mic";
+
+    StripConfig sLoopback{};
+    sLoopback.channelId = "LB1";
+    sLoopback.sourceDeviceId = "wasapi:loopback:{ep-same}";
+
+    BusConfig bMain{};
+    bMain.busId = "A1";
+    bMain.outputDeviceId = "wasapi:render:{ep-same}";
+    bMain.limiterEnabled = false;
+
+    BusConfig bOther{};
+    bOther.busId = "A2";
+    bOther.outputDeviceId = "wasapi:render:{ep-other}";
+    bOther.limiterEnabled = false;
+
+    BusConfig bMixMinus{};
+    bMixMinus.busId = "B2";
+    bMixMinus.outputDeviceId = "virt:chat";
+    bMixMinus.mixMinusExcludeStripId = "S1";
+    bMixMinus.limiterEnabled = false;
+
+    cfg.strips = {sCenter, sLoopback};
+    cfg.buses = {bMain, bOther, bMixMinus};
+    cfg.routes = {
+        {"S1", "A1", true, 0.0, false},
+        {"S1", "B2", true, 0.0, false},
+        {"LB1", "A1", true, 0.0, false}, // MUST be blocked by feedback-loop guard!
+        {"LB1", "A2", true, 0.0, false}, // Different endpoint: MUST pass!
+    };
+
+    RealtimeAudioMixer mixer;
+    mixer.applyConfig(cfg);
+    CHECK(mixer.sampleRateHz() == 48000);
+    CHECK(mixer.blockSizeFrames() == kFrames);
+    CHECK(mixer.stripIds().size() == 2);
+    CHECK(mixer.busIds().size() == 3);
+    CHECK(mixer.snapshotStripBindings().at("LB1") == "wasapi:loopback:{ep-same}");
+    CHECK(mixer.snapshotBusBindings().at("A1") == "wasapi:render:{ep-same}");
+
+    std::map<std::string, std::vector<float>> inputs;
+    inputs["S1"] = sine;
+    inputs["LB1"] = sine;
+    std::map<std::string, std::vector<float>> outputs;
+    mixer.processStereoBlock(inputs, kFrames, outputs);
+
+    CHECK(mixer.blocksProcessed() == 1);
+    CHECK(mixer.feedbackBlocked() == 1);
+
+    // A1 received S1 at unity (LB1 was blocked by feedback-loop guard!)
+    const StereoMeterSnapshot mA1 = measureInterleavedStereoFloat(outputs["A1"].data(), kFrames);
+    const StereoMeterSnapshot mIn = measureInterleavedStereoFloat(sine.data(), kFrames);
+    CHECK(std::abs(mA1.rmsDb - mIn.rmsDb) < 0.05);
+
+    // A2 received LB1 (different endpoint)
+    const StereoMeterSnapshot mA2 = measureInterleavedStereoFloat(outputs["A2"].data(), kFrames);
+    CHECK(std::abs(mA2.rmsDb - mIn.rmsDb) < 0.05);
+
+    // B2 excluded S1 via Mix-Minus
+    const StereoMeterSnapshot mB2 = measureInterleavedStereoFloat(outputs["B2"].data(), kFrames);
+    CHECK(mB2.peakDb == kMinDb);
+
+    // 2. VU ballistics decay slowly on silent block (~0.24 dB per 10 ms block, NOT instant -120 dB)
+    inputs.clear();
+    mixer.processStereoBlock(inputs, kFrames, outputs);
+    const std::string metersJson = mixer.allMetersJson(true);
+    CHECK(metersJson.find("\"strips\":{") != std::string::npos);
+    CHECK(metersJson.find("\"buses\":{") != std::string::npos);
+    CHECK(metersJson.find("\"master_muted\":false") != std::string::npos);
+    CHECK(metersJson.find("\"running\":true") != std::string::npos);
+    CHECK(metersJson.find("\"blocks_processed\":2") != std::string::npos);
+    CHECK(metersJson.find("\"feedback_blocked\":2") != std::string::npos);
+    CHECK(metersJson.find("\"underruns\":0") != std::string::npos);
+    CHECK(metersJson.find("\"peak_left_db\":-12.") != std::string::npos);
+    mixer.recordUnderrun();
+    CHECK(mixer.underruns() == 1);
+
+    // 3. Hard-left pan, solo, pre-fader vs post-fader, HPF + DSP state preservation, and panicMute
+    MixerConfig panCfg;
+    StripConfig sPan{};
+    sPan.channelId = "P1";
+    sPan.gainDb = -24.0;
+    sPan.pan = -1.0;
+    sPan.dsp.hpfEnabled = true;
+    sPan.dsp.hpfHz = 200.0;
+    StripConfig sMutedBySolo{};
+    sMutedBySolo.channelId = "P2";
+    sMutedBySolo.solo = false;
+    sPan.solo = true;
+
+    BusConfig bPost{};
+    bPost.busId = "POST";
+    bPost.limiterEnabled = false;
+    BusConfig bPre{};
+    bPre.busId = "PRE";
+    bPre.limiterEnabled = false;
+
+    panCfg.strips = {sPan, sMutedBySolo};
+    panCfg.buses = {bPost, bPre};
+    panCfg.routes = {
+        {"P1", "POST", true, 0.0, false},
+        {"P1", "PRE", true, 0.0, true},
+        {"P2", "POST", true, 0.0, false},
+    };
+    mixer.applyConfig(panCfg);
+    inputs.clear();
+    inputs["P1"] = sine;
+    inputs["P2"] = sine;
+    mixer.processStereoBlock(inputs, kFrames, outputs);
+    const StereoMeterSnapshot mPost = measureInterleavedStereoFloat(outputs["POST"].data(), kFrames);
+    const StereoMeterSnapshot mPre = measureInterleavedStereoFloat(outputs["PRE"].data(), kFrames);
+    CHECK(mPost.peakRightDb == kMinDb); // Hard left silences R
+    CHECK(mPre.rmsDb > mPost.rmsDb + 18.0); // Pre-fader bypasses -24 dB fader
+
+    // Config update preserving P1 DSP filter state (no crash, HPF attenuates continuous 30 Hz cleanly)
+    panCfg.strips[0].gainDb = 0.0;
+    panCfg.strips[0].pan = 0.0;
+    panCfg.strips[0].solo = false;
+    mixer.applyConfig(panCfg);
+    std::vector<float> low30(kFrames * 2, 0.0f);
+    size_t sampleIdx = 0;
+    for (int k = 0; k < 10; ++k) {
+        for (size_t i = 0; i < kFrames; ++i, ++sampleIdx) {
+            const float v = static_cast<float>(0.5 * std::sin(2.0 * kPi * 30.0 * static_cast<double>(sampleIdx) / 48000.0));
+            low30[i * 2] = v;
+            low30[i * 2 + 1] = v;
+        }
+        inputs.clear();
+        inputs["P1"] = low30;
+        if (k == 5) {
+            // Mid-stream update with identical HPF params must preserve filter state cleanly.
+            panCfg.strips[0].gainDb = 0.0;
+            mixer.applyConfig(panCfg);
+        }
+        mixer.processStereoBlock(inputs, kFrames, outputs);
+    }
+    const StereoMeterSnapshot lowIn = measureInterleavedStereoFloat(low30.data(), kFrames);
+    const StereoMeterSnapshot lowOut = measureInterleavedStereoFloat(outputs["PRE"].data(), kFrames);
+    CHECK((lowIn.rmsDb - lowOut.rmsDb) > 20.0);
+
+    // Panic mute immediately silences outputs
+    mixer.panicMute();
+    CHECK(mixer.isMasterMuted());
+    mixer.processStereoBlock(inputs, kFrames, outputs);
+    const StereoMeterSnapshot mPanic = measureInterleavedStereoFloat(outputs["PRE"].data(), kFrames);
+    CHECK(mPanic.peakDb == kMinDb);
+}
+
 } // namespace
 
 int main() {
@@ -361,6 +712,9 @@ int main() {
     testBrickwallLimiter();
     testMeters();
     testRingBufferClassifierAndHelpers();
+    testStereoMetersAndVirtualClassifier();
+    testParseMixerConfigJson();
+    testRealtimeMixerDspRoutingAndGuards();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "UNIT_TESTS_FAILED failures=%d\n", g_failures);

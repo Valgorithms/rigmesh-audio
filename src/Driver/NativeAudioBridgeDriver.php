@@ -20,6 +20,13 @@ use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
  *   WRITE_PCM <deviceId> <rate> <ch> <base64>
  *   CREATE_VIRTUAL <direction> <ch> <name>
  *   METERS <deviceId>
+ *   SYNC_MIXER <json>
+ *   MIXER_START
+ *   MIXER_STOP
+ *   MIXER_METERS
+ *   MIXER_PANIC
+ *   READ_BUS <busId> <frames> <rate> <ch>
+ *   APPS
  *   QUIT
  */
 final class NativeAudioBridgeDriver implements AudioDriverInterface
@@ -204,6 +211,137 @@ final class NativeAudioBridgeDriver implements AudioDriverInterface
         return is_array($decoded) ? $decoded : ['device_id' => $deviceId, 'raw' => self::stripOkPrefix($line)];
     }
 
+    /**
+     * @param array<string, mixed> $snapshot
+     * @return array<string, mixed>
+     */
+    public function syncMixer(array $snapshot): array
+    {
+        $fallbackResult = ['synced' => false, 'running' => false, 'fallback' => true];
+        if ($this->usingFallback) {
+            return $fallbackResult;
+        }
+        if (!is_resource($this->proc) && ($this->binaryPath === '' || !is_file($this->binaryPath))) {
+            if ($this->fallback !== null) {
+                $this->usingFallback = true;
+            }
+
+            return $fallbackResult;
+        }
+
+        $json = json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        $line = $this->sendOptionalCommand("SYNC_MIXER {$json}");
+        if ($line === null) {
+            return $fallbackResult;
+        }
+        $decoded = json_decode(self::stripOkPrefix($line), true);
+
+        return is_array($decoded) ? $decoded : $fallbackResult;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function startMixer(): array
+    {
+        $fallbackResult = ['running' => false, 'fallback' => true];
+        $line = $this->sendOptionalCommand('MIXER_START');
+        if ($line === null) {
+            return $fallbackResult;
+        }
+        $decoded = json_decode(self::stripOkPrefix($line), true);
+
+        return is_array($decoded) ? $decoded : $fallbackResult;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function stopMixer(): array
+    {
+        $fallbackResult = ['running' => false, 'fallback' => true];
+        $line = $this->sendOptionalCommand('MIXER_STOP');
+        if ($line === null) {
+            return $fallbackResult;
+        }
+        $decoded = json_decode(self::stripOkPrefix($line), true);
+
+        return is_array($decoded) ? $decoded : $fallbackResult;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function mixerMeters(): ?array
+    {
+        $line = $this->sendOptionalCommand('MIXER_METERS');
+        if ($line === null) {
+            return null;
+        }
+        $decoded = json_decode(self::stripOkPrefix($line), true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    public function panicMuteNative(): bool
+    {
+        $line = $this->sendOptionalCommand('MIXER_PANIC');
+
+        return $line !== null && str_starts_with($line, 'OK');
+    }
+
+    public function readBusPcm(string $busId, int $frameCount, int $sampleRateHz = 48_000, int $channels = 2): string
+    {
+        self::assertSafeToken($busId, 'busId');
+        $frames = max(0, min(65_536, $frameCount));
+        $rate = max(8_000, min(384_000, $sampleRateHz));
+        $ch = max(1, min(16, $channels));
+        $silence = str_repeat("\x00", $frames * $ch * 2);
+        if ($frames === 0) {
+            return '';
+        }
+
+        $line = $this->sendOptionalCommand("READ_BUS {$busId} {$frames} {$rate} {$ch}");
+        if ($line === null) {
+            return $silence;
+        }
+
+        $payload = trim(self::stripOkPrefix($line));
+        if ($payload === '') {
+            return $silence;
+        }
+        $bytes = base64_decode($payload, true);
+
+        return $bytes !== false ? $bytes : $silence;
+    }
+
+    /**
+     * @return list<AudioDeviceDescriptor>
+     */
+    public function listAudioApps(): array
+    {
+        $line = $this->sendOptionalCommand('APPS');
+        if ($line === null) {
+            return [];
+        }
+        $decoded = json_decode(self::stripOkPrefix($line), true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+
+        $rows = isset($decoded['apps']) && is_array($decoded['apps'])
+            ? $decoded['apps']
+            : (isset($decoded['devices']) && is_array($decoded['devices']) ? $decoded['devices'] : $decoded);
+        $out = [];
+        foreach ($rows as $row) {
+            if (is_array($row)) {
+                $out[] = AudioDeviceDescriptor::fromArray($row);
+            }
+        }
+
+        return $out;
+    }
+
     public function close(): void
     {
         if (is_resource($this->proc)) {
@@ -285,21 +423,47 @@ final class NativeAudioBridgeDriver implements AudioDriverInterface
         return true;
     }
 
-    private function sendCommand(string $command, bool $allowFallback = true): ?string
+    private function sendOptionalCommand(string $command): ?string
+    {
+        if ($this->usingFallback) {
+            return null;
+        }
+        if (!is_resource($this->proc) && ($this->binaryPath === '' || !is_file($this->binaryPath))) {
+            if ($this->fallback !== null) {
+                $this->usingFallback = true;
+            }
+
+            return null;
+        }
+
+        try {
+            return $this->sendCommand($command, allowFallback: true, throwOnError: false);
+        } catch (RuntimeException) {
+            return null;
+        }
+    }
+
+    private function sendCommand(string $command, bool $allowFallback = true, bool $throwOnError = true): ?string
     {
         if (!$this->ensureStarted()) {
             return null;
         }
         $clean = str_replace(["\r", "\n", "\0"], '', $command);
-        $written = @fwrite($this->pipes[0], $clean . "\n");
-        if ($written === false) {
-            $this->close();
-            if ($allowFallback && $this->fallback !== null) {
-                $this->usingFallback = true;
+        $payload = $clean . "\n";
+        $total = strlen($payload);
+        $offset = 0;
+        while ($offset < $total) {
+            $written = @fwrite($this->pipes[0], $offset === 0 ? $payload : substr($payload, $offset));
+            if ($written === false || $written === 0) {
+                $this->close();
+                if ($allowFallback && $this->fallback !== null) {
+                    $this->usingFallback = true;
 
-                return null;
+                    return null;
+                }
+                throw new RuntimeException('Failed to write command to native audio engine.');
             }
-            throw new RuntimeException('Failed to write command to native audio engine.');
+            $offset += $written;
         }
         @fflush($this->pipes[0]);
 
@@ -316,6 +480,9 @@ final class NativeAudioBridgeDriver implements AudioDriverInterface
 
         $trimmed = trim($line);
         if (str_starts_with($trimmed, 'ERR')) {
+            if (!$throwOnError) {
+                return null;
+            }
             throw new RuntimeException('Native audio engine error: ' . trim(substr($trimmed, 3)));
         }
 

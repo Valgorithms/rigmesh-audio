@@ -1,15 +1,56 @@
 #include "audio_engine_protocol.h"
+#include "realtime_mixer.h"
 
 #include <windows.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <avrt.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <objbase.h>
 #include <propsys.h>
 
+#if defined(__has_include)
+#if __has_include(<audioclientactivationparams.h>)
+#include <audioclientactivationparams.h>
+#define RIGMESH_HAS_ACTIVATION_PARAMS 1
+#endif
+#endif
+
+#if !defined(RIGMESH_HAS_ACTIVATION_PARAMS)
+#ifndef AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+typedef enum AUDIOCLIENT_ACTIVATION_TYPE {
+    AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1
+} AUDIOCLIENT_ACTIVATION_TYPE;
+
+typedef enum PROCESS_LOOPBACK_MODE {
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1
+} PROCESS_LOOPBACK_MODE;
+
+typedef struct AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+    DWORD TargetProcessId;
+    PROCESS_LOOPBACK_MODE ProcessLoopbackMode;
+} AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS;
+
+typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
+    AUDIOCLIENT_ACTIVATION_TYPE ActivationType;
+    union {
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS ProcessLoopbackParams;
+    };
+} AUDIOCLIENT_ACTIVATION_PARAMS;
+#endif
+#endif
+
+#ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+#define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
+#endif
+
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -17,8 +58,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -43,6 +86,14 @@ constexpr CLSID kClsidMMDeviceEnumerator = {
     0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}
 };
 
+constexpr IID kIidIUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+};
+
+constexpr IID kIidIAgileObject = {
+    0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}
+};
+
 constexpr IID kIidIMMDeviceEnumerator = {
     0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}
 };
@@ -57,6 +108,18 @@ constexpr IID kIidIAudioRenderClient = {
 
 constexpr IID kIidIAudioCaptureClient = {
     0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}
+};
+
+constexpr IID kIidIAudioSessionManager2 = {
+    0x77aa99a0, 0x1bd6, 0x484f, {0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f}
+};
+
+constexpr IID kIidIAudioSessionControl2 = {
+    0xbfb7ff88, 0x7239, 0x4fc9, {0x8f, 0xa2, 0x07, 0xc9, 0x50, 0xbe, 0x9c, 0x6d}
+};
+
+constexpr IID kIidIActivateAudioInterfaceCompletionHandler = {
+    0x41d949ab, 0x9862, 0x444a, {0x80, 0xf6, 0xc2, 0x61, 0x33, 0x4d, 0xa5, 0xeb}
 };
 
 template <typename T>
@@ -405,6 +468,386 @@ std::vector<AudioDeviceRecord> enumerateWasapiDevices() {
     return out;
 }
 
+bool parseProcessId(std::string_view sv, uint32_t& out) {
+    if (sv.empty()) {
+        return false;
+    }
+    uint32_t parsed = 0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size() || parsed == 0) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+std::string cleanProcessDisplayName(DWORD pid) {
+    std::string label;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hProc) {
+        wchar_t pathBuf[1024];
+        DWORD pathLen = static_cast<DWORD>(sizeof(pathBuf) / sizeof(pathBuf[0]));
+        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &pathLen) && pathLen > 0) {
+            std::wstring full(pathBuf, pathLen);
+            const size_t slash = full.find_last_of(L"\\/");
+            std::wstring base = (slash != std::wstring::npos) ? full.substr(slash + 1) : full;
+            if (base.size() > 4) {
+                std::wstring ext = base.substr(base.size() - 4);
+                std::string extUtf8 = toLowerAscii(wideToUtf8(ext.c_str()));
+                if (extUtf8 == ".exe") {
+                    base.resize(base.size() - 4);
+                }
+            }
+            label = wideToUtf8(base.c_str());
+        }
+        CloseHandle(hProc);
+    }
+    if (label.empty()) {
+        label = "PID " + std::to_string(pid);
+    } else if (label[0] >= 'a' && label[0] <= 'z') {
+        label[0] = static_cast<char>(label[0] - ('a' - 'A'));
+    }
+    return label + " (App)";
+}
+
+std::vector<AudioDeviceRecord> enumerateAppAudioSessions() {
+    std::vector<AudioDeviceRecord> out;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL,
+                                kIidIMMDeviceEnumerator,
+                                reinterpret_cast<void**>(enumerator.getAddressOf()))) || !enumerator) {
+        return out;
+    }
+    ComPtr<IMMDevice> defRender;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, defRender.getAddressOf())) || !defRender) {
+        return out;
+    }
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(defRender->Activate(kIidIAudioSessionManager2, CLSCTX_ALL, nullptr,
+                                   reinterpret_cast<void**>(mgr.getAddressOf()))) || !mgr) {
+        return out;
+    }
+    ComPtr<IAudioSessionEnumerator> sessionEnum;
+    if (FAILED(mgr->GetSessionEnumerator(sessionEnum.getAddressOf())) || !sessionEnum) {
+        return out;
+    }
+    int count = 0;
+    if (FAILED(sessionEnum->GetCount(&count)) || count <= 0) {
+        return out;
+    }
+
+    const DWORD selfPid = GetCurrentProcessId();
+    std::set<DWORD> seenPids;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IAudioSessionControl> ctrl;
+        if (FAILED(sessionEnum->GetSession(i, ctrl.getAddressOf())) || !ctrl) {
+            continue;
+        }
+        ComPtr<IAudioSessionControl2> ctrl2;
+        if (FAILED(ctrl->QueryInterface(kIidIAudioSessionControl2,
+                                        reinterpret_cast<void**>(ctrl2.getAddressOf()))) || !ctrl2) {
+            continue;
+        }
+        DWORD pid = 0;
+        if (FAILED(ctrl2->GetProcessId(&pid)) || pid == 0 || pid == selfPid) {
+            continue;
+        }
+        if (!seenPids.insert(pid).second) {
+            continue;
+        }
+
+        AudioDeviceRecord rec{};
+        rec.id = "wasapi:app:" + std::to_string(pid);
+        rec.name = cleanProcessDisplayName(pid);
+        rec.direction = "loopback";
+        rec.kind = "app_loopback";
+        rec.channels = static_cast<int>(kAudioChannels);
+        rec.sampleRate = static_cast<int>(kAudioSampleRate);
+        rec.bitDepth = 16;
+        rec.isDefault = false;
+        rec.isExclusiveCapable = false;
+        rec.isVirtual = false;
+        rec.backend = "win32-wasapi-app";
+        rec.provenance = "measured";
+        rec.osEnv = "windows";
+        out.push_back(std::move(rec));
+    }
+    return out;
+}
+
+using FnActivateAudioInterfaceAsync = HRESULT(WINAPI*)(
+    LPCWSTR deviceInterfacePath,
+    REFIID riid,
+    PROPVARIANT* activationParams,
+    IActivateAudioInterfaceCompletionHandler* completionHandler,
+    IActivateAudioInterfaceAsyncOperation** activationOperation
+);
+
+class MmdevapiLoader {
+public:
+    MmdevapiLoader() {
+        module_ = LoadLibraryW(L"mmdevapi.dll");
+        if (!module_) {
+            return;
+        }
+        FARPROC raw = GetProcAddress(module_, "ActivateAudioInterfaceAsync");
+        if (raw) {
+            std::memcpy(&fnActivate_, &raw, sizeof(fnActivate_));
+        }
+    }
+
+    ~MmdevapiLoader() {
+        if (module_) {
+            FreeLibrary(module_);
+        }
+    }
+
+    bool available() const { return fnActivate_ != nullptr; }
+    FnActivateAudioInterfaceAsync fnActivate() const { return fnActivate_; }
+
+    MmdevapiLoader(const MmdevapiLoader&) = delete;
+    MmdevapiLoader& operator=(const MmdevapiLoader&) = delete;
+
+private:
+    HMODULE module_ = nullptr;
+    FnActivateAudioInterfaceAsync fnActivate_ = nullptr;
+};
+
+class ProcessLoopbackActivationHandler final
+    : public IActivateAudioInterfaceCompletionHandler,
+      public IAgileObject {
+public:
+    ProcessLoopbackActivationHandler() {
+        event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+
+    ~ProcessLoopbackActivationHandler() {
+        if (event_) {
+            CloseHandle(event_);
+        }
+    }
+
+    ProcessLoopbackActivationHandler(const ProcessLoopbackActivationHandler&) = delete;
+    ProcessLoopbackActivationHandler& operator=(const ProcessLoopbackActivationHandler&) = delete;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) {
+            return E_POINTER;
+        }
+        *ppv = nullptr;
+        if (IsEqualGUID(riid, kIidIUnknown) ||
+            IsEqualGUID(riid, kIidIActivateAudioInterfaceCompletionHandler)) {
+            *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualGUID(riid, kIidIAgileObject)) {
+            *ppv = static_cast<IAgileObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG prev = refCount_.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 1) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(prev - 1);
+    }
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
+        HRESULT hrActivate = E_FAIL;
+        IUnknown* punk = nullptr;
+        if (op) {
+            const HRESULT hr = op->GetActivateResult(&hrActivate, &punk);
+            if (FAILED(hr)) {
+                hrActivate = hr;
+            } else if (SUCCEEDED(hrActivate) && punk) {
+                ComPtr<IAudioClient> client;
+                if (SUCCEEDED(punk->QueryInterface(kIidIAudioClient,
+                                                   reinterpret_cast<void**>(client.releaseAndGetAddressOf())))) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    client_ = std::move(client);
+                }
+            }
+            if (punk) {
+                punk->Release();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            activateResult_ = hrActivate;
+        }
+        if (event_) {
+            SetEvent(event_);
+        }
+        return S_OK;
+    }
+
+    bool waitForClient(DWORD timeoutMs, ComPtr<IAudioClient>& outClient) {
+        if (!event_) {
+            return false;
+        }
+        if (WaitForSingleObject(event_, timeoutMs) != WAIT_OBJECT_0) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (FAILED(activateResult_) || !client_) {
+            return false;
+        }
+        outClient = std::move(client_);
+        return true;
+    }
+
+private:
+    std::atomic<LONG> refCount_{1};
+    HANDLE event_ = nullptr;
+    std::mutex mutex_;
+    HRESULT activateResult_ = E_FAIL;
+    ComPtr<IAudioClient> client_;
+};
+
+class WasapiProcessLoopbackStream {
+public:
+    ~WasapiProcessLoopbackStream() { close(); }
+
+    bool open(const MmdevapiLoader& loader, uint32_t targetPid) {
+        close();
+        if (!loader.available() || targetPid == 0) {
+            return false;
+        }
+
+        AUDIOCLIENT_ACTIVATION_PARAMS params{};
+        params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+        params.ProcessLoopbackParams.TargetProcessId = static_cast<DWORD>(targetPid);
+        params.ProcessLoopbackParams.ProcessLoopbackMode =
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+
+        PROPVARIANT activateParams{};
+        PropVariantInit(&activateParams);
+        activateParams.vt = VT_BLOB;
+        activateParams.blob.cbSize = sizeof(params);
+        activateParams.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+
+        auto* rawHandler = new ProcessLoopbackActivationHandler();
+        ComPtr<ProcessLoopbackActivationHandler> handler;
+        *handler.getAddressOf() = rawHandler;
+
+        ComPtr<IActivateAudioInterfaceAsyncOperation> asyncOp;
+        const HRESULT hr = loader.fnActivate()(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            kIidIAudioClient,
+            &activateParams,
+            handler.get(),
+            asyncOp.getAddressOf());
+        if (FAILED(hr)) {
+            return false;
+        }
+        if (!handler->waitForClient(2000, client_) || !client_) {
+            close();
+            return false;
+        }
+
+        WAVEFORMATEX wfx{};
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = static_cast<WORD>(kAudioChannels);
+        wfx.nSamplesPerSec = kAudioSampleRate;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = static_cast<WORD>((wfx.nChannels * wfx.wBitsPerSample) / 8);
+        wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+        wfx.cbSize = 0;
+
+        const DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
+                            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        const REFERENCE_TIME hnsBufferDuration = 1000000; // 100 ms
+        if (FAILED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hnsBufferDuration, 0, &wfx, nullptr))) {
+            close();
+            return false;
+        }
+        if (FAILED(client_->GetService(kIidIAudioCaptureClient,
+                                       reinterpret_cast<void**>(captureClient_.getAddressOf()))) || !captureClient_) {
+            close();
+            return false;
+        }
+        if (FAILED(client_->Start())) {
+            close();
+            return false;
+        }
+        started_ = true;
+        return true;
+    }
+
+    bool readFramesNonBlocking(int16_t* dst, size_t reqFrames, size_t outChannels) {
+        if (!dst || reqFrames == 0 || outChannels == 0) {
+            return false;
+        }
+        if (!started_ || !captureClient_) {
+            std::memset(dst, 0, reqFrames * outChannels * sizeof(int16_t));
+            return false;
+        }
+        size_t writtenFrames = 0;
+        while (writtenFrames < reqFrames) {
+            UINT32 packetLength = 0;
+            if (FAILED(captureClient_->GetNextPacketSize(&packetLength))) {
+                break;
+            }
+            if (packetLength == 0) {
+                break;
+            }
+            BYTE* data = nullptr;
+            UINT32 numFramesAvailable = 0;
+            DWORD flags = 0;
+            if (FAILED(captureClient_->GetBuffer(&data, &numFramesAvailable, &flags, nullptr, nullptr))) {
+                break;
+            }
+            const size_t copyFrames = std::min(reqFrames - writtenFrames, static_cast<size_t>(numFramesAvailable));
+            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+            for (size_t f = 0; f < copyFrames; ++f) {
+                for (size_t ch = 0; ch < outChannels; ++ch) {
+                    if (silent) {
+                        dst[(writtenFrames + f) * outChannels + ch] = 0;
+                    } else {
+                        const size_t srcCh = std::min<size_t>(ch, kAudioChannels - 1);
+                        const uint8_t* ptr = data + f * 4u + srcCh * 2u;
+                        int16_t sample = 0;
+                        std::memcpy(&sample, ptr, sizeof(int16_t));
+                        dst[(writtenFrames + f) * outChannels + ch] = sample;
+                    }
+                }
+            }
+            captureClient_->ReleaseBuffer(numFramesAvailable);
+            writtenFrames += copyFrames;
+        }
+        if (writtenFrames < reqFrames) {
+            std::memset(dst + writtenFrames * outChannels, 0,
+                        (reqFrames - writtenFrames) * outChannels * sizeof(int16_t));
+        }
+        return true;
+    }
+
+    void close() {
+        if (started_ && client_) {
+            client_->Stop();
+        }
+        started_ = false;
+        captureClient_.reset();
+        client_.reset();
+    }
+
+private:
+    ComPtr<IAudioClient> client_;
+    ComPtr<IAudioCaptureClient> captureClient_;
+    bool started_ = false;
+};
+
 std::vector<AudioDeviceRecord> makeSimulatedDevices() {
     std::vector<AudioDeviceRecord> out;
 
@@ -561,6 +1004,47 @@ public:
         return true;
     }
 
+    bool readFramesNonBlocking(int16_t* dst, size_t reqFrames, size_t outChannels) {
+        if (!started_ || isRender_ || !captureClient_ || !wfx_) {
+            return false;
+        }
+        const size_t srcChannels = wfx_->nChannels;
+        const size_t bytesPerSample = static_cast<size_t>(wfx_->wBitsPerSample) / 8;
+        size_t writtenFrames = 0;
+        while (writtenFrames < reqFrames) {
+            UINT32 packetLength = 0;
+            if (FAILED(captureClient_->GetNextPacketSize(&packetLength)) || packetLength == 0) {
+                break;
+            }
+            BYTE* data = nullptr;
+            UINT32 numFramesAvailable = 0;
+            DWORD flags = 0;
+            if (FAILED(captureClient_->GetBuffer(&data, &numFramesAvailable, &flags, nullptr, nullptr))) {
+                break;
+            }
+            const size_t copyFrames = std::min(reqFrames - writtenFrames, static_cast<size_t>(numFramesAvailable));
+            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+            for (size_t f = 0; f < copyFrames; ++f) {
+                for (size_t ch = 0; ch < outChannels; ++ch) {
+                    if (silent) {
+                        dst[(writtenFrames + f) * outChannels + ch] = 0;
+                    } else {
+                        const size_t srcCh = std::min(ch, srcChannels - 1);
+                        const uint8_t* ptr = data + f * wfx_->nBlockAlign + srcCh * bytesPerSample;
+                        dst[(writtenFrames + f) * outChannels + ch] = floatToS16(readSampleAsFloat(ptr, fmt_));
+                    }
+                }
+            }
+            captureClient_->ReleaseBuffer(numFramesAvailable);
+            writtenFrames += copyFrames;
+        }
+        if (writtenFrames < reqFrames) {
+            std::memset(dst + writtenFrames * outChannels, 0,
+                        (reqFrames - writtenFrames) * outChannels * sizeof(int16_t));
+        }
+        return true;
+    }
+
     bool writeFrames(const int16_t* src, size_t frameCount, size_t inChannels) {
         if (!started_ || !isRender_ || !renderClient_ || !wfx_) {
             return false;
@@ -603,6 +1087,36 @@ public:
         return true;
     }
 
+    bool writeFramesNonBlocking(const int16_t* src, size_t frameCount, size_t inChannels) {
+        if (!started_ || !isRender_ || !renderClient_ || !wfx_) {
+            return false;
+        }
+        UINT32 padding = 0;
+        if (FAILED(client_->GetCurrentPadding(&padding))) {
+            return false;
+        }
+        const UINT32 avail = (bufferFrameCount_ > padding) ? (bufferFrameCount_ - padding) : 0;
+        if (avail == 0) {
+            return false;
+        }
+        const UINT32 batch = static_cast<UINT32>(std::min<size_t>(avail, frameCount));
+        BYTE* data = nullptr;
+        if (FAILED(renderClient_->GetBuffer(batch, &data)) || !data) {
+            return false;
+        }
+        const size_t dstChannels = wfx_->nChannels;
+        const size_t bytesPerSample = static_cast<size_t>(wfx_->wBitsPerSample) / 8;
+        for (UINT32 f = 0; f < batch; ++f) {
+            for (size_t ch = 0; ch < dstChannels; ++ch) {
+                const size_t srcCh = std::min(ch, inChannels - 1);
+                const float val = s16ToFloat(src[f * inChannels + srcCh]);
+                uint8_t* ptr = data + f * wfx_->nBlockAlign + ch * bytesPerSample;
+                writeFloatAsSample(ptr, fmt_, val);
+            }
+        }
+        return SUCCEEDED(renderClient_->ReleaseBuffer(batch, 0));
+    }
+
     void close() {
         if (started_ && client_) {
             client_->Stop();
@@ -632,7 +1146,7 @@ private:
 
 struct DeviceEntry {
     AudioDeviceRecord record;
-    std::unique_ptr<PcmRingBuffer> ring;
+    std::shared_ptr<PcmRingBuffer> ring;
     double synthPhase = 0.0;
 };
 
@@ -643,7 +1157,9 @@ public:
     }
 
     ~AudioEngineWin32() {
+        stopMixer();
         streams_.clear();
+        appStreams_.clear();
     }
 
     void refreshDevices() {
@@ -652,18 +1168,11 @@ public:
         if (discovered.empty() && !dryRun_) {
             discovered = makeSimulatedDevices();
         }
-        for (auto& rec : discovered) {
-            rec.osEnv = "windows";
-            auto it = devices_.find(rec.id);
-            if (it == devices_.end()) {
-                DeviceEntry entry{};
-                entry.record = rec;
-                entry.ring = std::make_unique<PcmRingBuffer>();
-                devices_.emplace(rec.id, std::move(entry));
-            } else {
-                it->second.record = rec;
-            }
+        if (!dryRun_) {
+            auto apps = enumerateAppAudioSessions();
+            discovered.insert(discovered.end(), apps.begin(), apps.end());
         }
+        mergeDiscoveredDevices(discovered);
     }
 
     std::string handleCommand(std::string_view rawLine, bool& shouldQuit) {
@@ -679,17 +1188,30 @@ public:
         }
         if (cmd == kCmdQuit) {
             shouldQuit = true;
+            stopMixer();
             streams_.clear();
+            appStreams_.clear();
             return std::string(kReplyBye);
         }
         if (cmd == kCmdDevices) {
             refreshDevices();
             std::vector<AudioDeviceRecord> list;
-            list.reserve(devices_.size());
-            for (const auto& kv : devices_) {
-                list.push_back(kv.second.record);
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                list.reserve(devices_.size());
+                for (const auto& kv : devices_) {
+                    list.push_back(kv.second.record);
+                }
             }
             return std::string(kReplyOkPrefix) + devicesToJsonArray(list);
+        }
+        if (cmd == kCmdApps) {
+            std::vector<AudioDeviceRecord> apps;
+            if (!dryRun_) {
+                apps = enumerateAppAudioSessions();
+                mergeDiscoveredDevices(apps);
+            }
+            return std::string(kReplyOkPrefix) + devicesToJsonArray(apps);
         }
         if (cmd == kCmdCreateVirtual) {
             const std::string_view dir = nextToken(rest);
@@ -717,8 +1239,11 @@ public:
 
             DeviceEntry entry{};
             entry.record = rec;
-            entry.ring = std::make_unique<PcmRingBuffer>();
-            devices_.emplace(id, std::move(entry));
+            entry.ring = std::make_shared<PcmRingBuffer>();
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                devices_.emplace(id, std::move(entry));
+            }
             return std::string(kReplyOkPrefix) + deviceToJson(rec);
         }
         if (cmd == kCmdReadPcm) {
@@ -737,36 +1262,64 @@ public:
                 return "ERR invalid_read_pcm_args";
             }
             const std::string id(idTok);
-            auto it = devices_.find(id);
-            if (it == devices_.end()) {
-                return "ERR unknown_device";
+            std::shared_ptr<PcmRingBuffer> ring;
+            std::string backend;
+            std::string provenance;
+            double synthPhase = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                auto it = devices_.find(id);
+                if (it == devices_.end()) {
+                    return "ERR unknown_device";
+                }
+                ring = it->second.ring;
+                backend = it->second.record.backend;
+                provenance = it->second.record.provenance;
+                synthPhase = it->second.synthPhase;
             }
             if (frames == 0) {
                 return std::string(kReplyOkPrefix);
             }
-            DeviceEntry& dev = it->second;
             const size_t totalSamples = static_cast<size_t>(frames) * static_cast<size_t>(channels);
             std::vector<int16_t> pcm(totalSamples, 0);
 
-            const bool isRealWasapi = !dryRun_ && dev.record.provenance == "measured" &&
+            const bool isAppLoopback = !dryRun_ && provenance == "measured" &&
+                                       id.rfind("wasapi:app:", 0) == 0;
+            const bool isRealWasapi = !dryRun_ && provenance == "measured" &&
                                       (id.rfind("wasapi:capture:", 0) == 0 || id.rfind("wasapi:loopback:", 0) == 0);
-            if (isRealWasapi) {
+            if (isAppLoopback) {
+                uint32_t pid = 0;
+                if (!parseProcessId(id.substr(11), pid)) {
+                    return "ERR invalid_app_pid";
+                }
+                WasapiProcessLoopbackStream* stream = getOrOpenAppStream(id, pid);
+                if (!stream || !stream->readFramesNonBlocking(
+                                   pcm.data(), static_cast<size_t>(frames), static_cast<size_t>(channels))) {
+                    return "ERR wasapi_app_read_failed";
+                }
+                ring->setMeter(measureS16(pcm.data(), pcm.size()));
+            } else if (isRealWasapi) {
                 const bool isLoopback = (id.rfind("wasapi:loopback:", 0) == 0);
                 const std::string endpointId = id.substr(isLoopback ? 16 : 15);
                 WasapiStream* stream = getOrOpenStream(id, endpointId, false, isLoopback);
                 if (!stream || !stream->readFrames(pcm.data(), static_cast<size_t>(frames), static_cast<size_t>(channels))) {
                     return "ERR wasapi_read_failed";
                 }
-                dev.ring->setMeter(measureS16(pcm.data(), pcm.size()));
-            } else if (dev.record.backend == "virtual") {
-                dev.ring->read(pcm.data(), pcm.size());
+                ring->setMeter(measureS16(pcm.data(), pcm.size()));
+            } else if (backend == "virtual") {
+                ring->read(pcm.data(), pcm.size());
             } else {
-                const size_t got = dev.ring->read(pcm.data(), pcm.size());
+                const size_t got = ring->read(pcm.data(), pcm.size());
                 if (got == 0) {
                     generateSyntheticSineS16(
                         pcm.data(), static_cast<size_t>(frames), static_cast<size_t>(channels),
-                        static_cast<uint32_t>(rate), dev.synthPhase, 440.0, 0.25);
-                    dev.ring->setMeter(measureS16(pcm.data(), pcm.size()));
+                        static_cast<uint32_t>(rate), synthPhase, 440.0, 0.25);
+                    ring->setMeter(measureS16(pcm.data(), pcm.size()));
+                    std::lock_guard<std::mutex> lock(devicesMutex_);
+                    auto it = devices_.find(id);
+                    if (it != devices_.end()) {
+                        it->second.synthPhase = synthPhase;
+                    }
                 }
             }
 
@@ -788,9 +1341,16 @@ public:
                 return "ERR invalid_write_pcm_args";
             }
             const std::string id(idTok);
-            auto it = devices_.find(id);
-            if (it == devices_.end()) {
-                return "ERR unknown_device";
+            std::shared_ptr<PcmRingBuffer> ring;
+            std::string provenance;
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                auto it = devices_.find(id);
+                if (it == devices_.end()) {
+                    return "ERR unknown_device";
+                }
+                ring = it->second.ring;
+                provenance = it->second.record.provenance;
             }
             std::vector<uint8_t> bytes;
             if (!base64Decode(b64Tok, bytes) || bytes.empty()) {
@@ -804,8 +1364,7 @@ public:
             decodeS16Le(bytes.data(), bytes.size(), pcm);
             const size_t frames = pcm.size() / static_cast<size_t>(channels);
 
-            DeviceEntry& dev = it->second;
-            const bool isRealWasapi = !dryRun_ && dev.record.provenance == "measured" &&
+            const bool isRealWasapi = !dryRun_ && provenance == "measured" &&
                                       id.rfind("wasapi:render:", 0) == 0;
             if (isRealWasapi) {
                 const std::string endpointId = id.substr(14);
@@ -813,9 +1372,9 @@ public:
                 if (!stream || !stream->writeFrames(pcm.data(), frames, static_cast<size_t>(channels))) {
                     return "ERR wasapi_write_failed";
                 }
-                dev.ring->setMeter(measureS16(pcm.data(), pcm.size()));
+                ring->setMeter(measureS16(pcm.data(), pcm.size()));
             } else {
-                dev.ring->write(pcm.data(), pcm.size());
+                ring->write(pcm.data(), pcm.size());
             }
             return "OK bytes=" + std::to_string(bytes.size());
         }
@@ -824,16 +1383,366 @@ public:
             if (idTok.empty() || !trimAscii(rest).empty()) {
                 return "ERR invalid_meters_args";
             }
-            auto it = devices_.find(std::string(idTok));
-            if (it == devices_.end()) {
-                return "ERR unknown_device";
+            std::shared_ptr<PcmRingBuffer> ring;
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                auto it = devices_.find(std::string(idTok));
+                if (it == devices_.end()) {
+                    return "ERR unknown_device";
+                }
+                ring = it->second.ring;
             }
-            return std::string(kReplyOkPrefix) + meterToJson(it->second.ring->meter());
+            return std::string(kReplyOkPrefix) + meterToJson(ring->meter());
+        }
+        if (cmd == kCmdSyncMixer) {
+            const std::string_view json = trimAscii(rest);
+            MixerConfig cfg;
+            std::string err;
+            if (!parseMixerConfigJson(json, cfg, &err)) {
+                return "ERR invalid_mixer_config " + err;
+            }
+            mixer_.applyConfig(cfg);
+            {
+                std::lock_guard<std::mutex> lock(busRingsMutex_);
+                std::set<std::string> active;
+                for (const auto& b : cfg.buses) {
+                    if (!b.busId.empty()) {
+                        active.insert(b.busId);
+                        busRings_.try_emplace(b.busId, std::make_shared<PcmRingBuffer>());
+                    }
+                }
+                for (auto it = busRings_.begin(); it != busRings_.end();) {
+                    if (active.count(it->first) == 0) {
+                        it = busRings_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            const bool running = mixerRunning_.load(std::memory_order_acquire);
+            return "OK {\"synced\":true,\"strips\":" + std::to_string(cfg.strips.size()) +
+                   ",\"buses\":" + std::to_string(cfg.buses.size()) +
+                   ",\"running\":" + (running ? "true" : "false") + "}";
+        }
+        if (cmd == kCmdMixerStart) {
+            startMixer();
+            return "OK {\"running\":true}";
+        }
+        if (cmd == kCmdMixerStop) {
+            stopMixer();
+            return "OK {\"running\":false}";
+        }
+        if (cmd == kCmdMixerMeters) {
+            return std::string(kReplyOkPrefix) +
+                   mixer_.allMetersJson(mixerRunning_.load(std::memory_order_acquire));
+        }
+        if (cmd == kCmdMixerPanic) {
+            mixer_.panicMute();
+            return "OK {\"master_muted\":true}";
+        }
+        if (cmd == kCmdReadBus) {
+            const std::string_view busTok = nextToken(rest);
+            const std::string_view framesTok = nextToken(rest);
+            const std::string_view rateTok = nextToken(rest);
+            const std::string_view chTok = nextToken(rest);
+            int frames = 0;
+            int rate = 0;
+            int channels = 0;
+            if (busTok.empty() ||
+                !parseBoundedInt(framesTok, 0, static_cast<int>(kMaxIoFrames), frames) ||
+                !parseBoundedInt(rateTok, static_cast<int>(kMinSampleRate), static_cast<int>(kMaxIoSampleRate), rate) ||
+                !parseBoundedInt(chTok, static_cast<int>(kMinChannels), static_cast<int>(kMaxChannels), channels) ||
+                !trimAscii(rest).empty()) {
+                return "ERR invalid_read_bus_args";
+            }
+            std::shared_ptr<PcmRingBuffer> ring;
+            {
+                std::lock_guard<std::mutex> lock(busRingsMutex_);
+                auto it = busRings_.find(std::string(busTok));
+                if (it == busRings_.end()) {
+                    return "ERR unknown_bus";
+                }
+                ring = it->second;
+            }
+            if (frames == 0) {
+                return std::string(kReplyOkPrefix);
+            }
+            const size_t reqFrames = static_cast<size_t>(frames);
+            const size_t reqCh = static_cast<size_t>(channels);
+            std::vector<int16_t> outPcm(reqFrames * reqCh, 0);
+            if (reqCh == kAudioChannels) {
+                ring->read(outPcm.data(), outPcm.size());
+            } else {
+                std::vector<int16_t> stereo(reqFrames * kAudioChannels, 0);
+                ring->read(stereo.data(), stereo.size());
+                for (size_t f = 0; f < reqFrames; ++f) {
+                    const int16_t l = stereo[f * 2];
+                    const int16_t r = stereo[f * 2 + 1];
+                    if (reqCh == 1) {
+                        outPcm[f] = static_cast<int16_t>((static_cast<int>(l) + static_cast<int>(r)) / 2);
+                    } else {
+                        outPcm[f * reqCh] = l;
+                        outPcm[f * reqCh + 1] = r;
+                    }
+                }
+            }
+            std::vector<uint8_t> bytes;
+            encodeS16Le(outPcm.data(), outPcm.size(), bytes);
+            return std::string(kReplyOkPrefix) + base64Encode(bytes.data(), bytes.size());
         }
         return "ERR unknown_command";
     }
 
 private:
+    void mergeDiscoveredDevices(std::vector<AudioDeviceRecord>& discovered) {
+        std::lock_guard<std::mutex> lock(devicesMutex_);
+        for (auto& rec : discovered) {
+            rec.osEnv = "windows";
+            auto it = devices_.find(rec.id);
+            if (it == devices_.end()) {
+                DeviceEntry entry{};
+                entry.record = rec;
+                entry.ring = std::make_shared<PcmRingBuffer>();
+                devices_.emplace(rec.id, std::move(entry));
+            } else {
+                it->second.record = rec;
+            }
+        }
+    }
+
+    std::shared_ptr<PcmRingBuffer> findDeviceRing(const std::string& id) const {
+        std::lock_guard<std::mutex> lock(devicesMutex_);
+        auto it = devices_.find(id);
+        return (it != devices_.end()) ? it->second.ring : nullptr;
+    }
+
+    std::shared_ptr<PcmRingBuffer> getOrCreateBusRing(const std::string& busId) {
+        std::lock_guard<std::mutex> lock(busRingsMutex_);
+        auto [it, _] = busRings_.try_emplace(busId, std::make_shared<PcmRingBuffer>());
+        return it->second;
+    }
+
+    void startMixer() {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        if (mixerRunning_.load(std::memory_order_acquire)) {
+            return;
+        }
+        mixerStopRequested_.store(false, std::memory_order_release);
+        mixerRunning_.store(true, std::memory_order_release);
+        mixerThread_ = std::thread([this]() { mixerLoop(); });
+    }
+
+    void stopMixer() {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        if (!mixerRunning_.load(std::memory_order_acquire) && !mixerThread_.joinable()) {
+            return;
+        }
+        mixerStopRequested_.store(true, std::memory_order_release);
+        if (mixerThread_.joinable()) {
+            mixerThread_.join();
+        }
+        mixerRunning_.store(false, std::memory_order_release);
+    }
+
+    void mixerLoop() {
+        std::unique_ptr<CoInitGuard> coInit;
+        std::unique_ptr<MmcssGuard> mmcss;
+        if (!dryRun_) {
+            coInit = std::make_unique<CoInitGuard>();
+            mmcss = std::make_unique<MmcssGuard>(L"Pro Audio");
+        }
+        MmdevapiLoader mmdevapi;
+        std::map<std::string, std::unique_ptr<WasapiStream>> localStreams;
+        std::map<std::string, std::unique_ptr<WasapiProcessLoopbackStream>> localAppStreams;
+        std::map<std::string, std::chrono::steady_clock::time_point> retryAfter;
+
+        auto nextTick = std::chrono::steady_clock::now();
+        std::vector<int16_t> s16Buf;
+        std::map<std::string, std::vector<float>> stripInputs;
+        std::map<std::string, std::vector<float>> busOutputs;
+
+        while (!mixerStopRequested_.load(std::memory_order_acquire)) {
+            const uint32_t sampleRate = mixer_.sampleRateHz();
+            const size_t blockFrames = std::clamp<size_t>(
+                mixer_.blockSizeFrames(), 32u, kMaxIoFrames);
+            const size_t totalSamples = blockFrames * kAudioChannels;
+            const auto blockDuration = std::chrono::microseconds(
+                static_cast<int64_t>((static_cast<double>(blockFrames) * 1000000.0) /
+                                     static_cast<double>(sampleRate)));
+            const auto nowStart = std::chrono::steady_clock::now();
+            nextTick += blockDuration;
+
+            const auto stripBindings = mixer_.snapshotStripBindings();
+            const auto busBindings = mixer_.snapshotBusBindings();
+
+            std::set<std::string> activeStreamKeys;
+            std::set<std::string> activeAppKeys;
+            for (const auto& [_, devId] : stripBindings) {
+                if (devId.rfind("wasapi:app:", 0) == 0) {
+                    activeAppKeys.insert(devId);
+                } else if (devId.rfind("wasapi:capture:", 0) == 0 ||
+                           devId.rfind("wasapi:loopback:", 0) == 0) {
+                    activeStreamKeys.insert(devId);
+                }
+            }
+            for (const auto& [_, devId] : busBindings) {
+                if (devId.rfind("wasapi:render:", 0) == 0) {
+                    activeStreamKeys.insert(devId);
+                }
+            }
+            for (auto it = localStreams.begin(); it != localStreams.end();) {
+                if (activeStreamKeys.count(it->first) == 0) {
+                    it = localStreams.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = localAppStreams.begin(); it != localAppStreams.end();) {
+                if (activeAppKeys.count(it->first) == 0) {
+                    it = localAppStreams.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            s16Buf.resize(totalSamples);
+            stripInputs.clear();
+            busOutputs.clear();
+
+            for (const auto& [stripId, srcDevId] : stripBindings) {
+                if (srcDevId.empty()) {
+                    continue;
+                }
+                std::fill(s16Buf.begin(), s16Buf.end(), static_cast<int16_t>(0));
+                bool filled = false;
+
+                if (!dryRun_ && srcDevId.rfind("wasapi:app:", 0) == 0) {
+                    uint32_t pid = 0;
+                    if (parseProcessId(srcDevId.substr(11), pid)) {
+                        auto it = localAppStreams.find(srcDevId);
+                        if (it == localAppStreams.end()) {
+                            auto rIt = retryAfter.find(srcDevId);
+                            if (rIt == retryAfter.end() || nowStart >= rIt->second) {
+                                auto s = std::make_unique<WasapiProcessLoopbackStream>();
+                                if (s->open(mmdevapi, pid)) {
+                                    it = localAppStreams.emplace(srcDevId, std::move(s)).first;
+                                    retryAfter.erase(srcDevId);
+                                } else {
+                                    retryAfter[srcDevId] = nowStart + std::chrono::seconds(2);
+                                }
+                            }
+                        }
+                        if (it != localAppStreams.end()) {
+                            filled = it->second->readFramesNonBlocking(
+                                s16Buf.data(), blockFrames, kAudioChannels);
+                            if (!filled) {
+                                localAppStreams.erase(it);
+                                retryAfter[srcDevId] = nowStart + std::chrono::seconds(2);
+                            }
+                        }
+                    }
+                } else if (!dryRun_ &&
+                           (srcDevId.rfind("wasapi:capture:", 0) == 0 ||
+                            srcDevId.rfind("wasapi:loopback:", 0) == 0)) {
+                    const bool isLoopback = (srcDevId.rfind("wasapi:loopback:", 0) == 0);
+                    const std::string endpointId = srcDevId.substr(isLoopback ? 16 : 15);
+                    auto it = localStreams.find(srcDevId);
+                    if (it == localStreams.end()) {
+                        auto rIt = retryAfter.find(srcDevId);
+                        if (rIt == retryAfter.end() || nowStart >= rIt->second) {
+                            auto s = std::make_unique<WasapiStream>();
+                            if (s->open(endpointId, false, isLoopback)) {
+                                it = localStreams.emplace(srcDevId, std::move(s)).first;
+                                retryAfter.erase(srcDevId);
+                            } else {
+                                retryAfter[srcDevId] = nowStart + std::chrono::seconds(2);
+                            }
+                        }
+                    }
+                    if (it != localStreams.end()) {
+                        filled = it->second->readFramesNonBlocking(
+                            s16Buf.data(), blockFrames, kAudioChannels);
+                        if (!filled) {
+                            localStreams.erase(it);
+                            retryAfter[srcDevId] = nowStart + std::chrono::seconds(2);
+                        }
+                    }
+                } else {
+                    auto ring = findDeviceRing(srcDevId);
+                    if (ring) {
+                        const size_t got = ring->read(s16Buf.data(), totalSamples);
+                        if (got > 0) {
+                            filled = true;
+                            if (got < totalSamples) {
+                                mixer_.recordUnderrun();
+                            }
+                        }
+                    }
+                }
+
+                if (filled) {
+                    auto& fVec = stripInputs[stripId];
+                    fVec.resize(totalSamples);
+                    s16ToFloatBuffer(s16Buf.data(), fVec.data(), totalSamples);
+                }
+            }
+
+            mixer_.processStereoBlock(stripInputs, blockFrames, busOutputs);
+
+            for (const auto& [busId, floatBuf] : busOutputs) {
+                if (floatBuf.size() < totalSamples) {
+                    continue;
+                }
+                floatToS16Buffer(floatBuf.data(), s16Buf.data(), totalSamples);
+                auto busRing = getOrCreateBusRing(busId);
+                if (busRing) {
+                    busRing->write(s16Buf.data(), totalSamples);
+                }
+
+                auto bindIt = busBindings.find(busId);
+                if (bindIt == busBindings.end() || bindIt->second.empty()) {
+                    continue;
+                }
+                const std::string& dstDevId = bindIt->second;
+                if (!dryRun_ && dstDevId.rfind("wasapi:render:", 0) == 0) {
+                    const std::string endpointId = dstDevId.substr(14);
+                    auto it = localStreams.find(dstDevId);
+                    if (it == localStreams.end()) {
+                        auto rIt = retryAfter.find(dstDevId);
+                        if (rIt == retryAfter.end() || nowStart >= rIt->second) {
+                            auto s = std::make_unique<WasapiStream>();
+                            if (s->open(endpointId, true, false)) {
+                                it = localStreams.emplace(dstDevId, std::move(s)).first;
+                                retryAfter.erase(dstDevId);
+                            } else {
+                                retryAfter[dstDevId] = nowStart + std::chrono::seconds(2);
+                            }
+                        }
+                    }
+                    if (it != localStreams.end()) {
+                        it->second->writeFramesNonBlocking(s16Buf.data(), blockFrames, kAudioChannels);
+                    }
+                } else {
+                    auto ring = findDeviceRing(dstDevId);
+                    if (ring) {
+                        ring->write(s16Buf.data(), totalSamples);
+                    }
+                }
+            }
+
+            const auto nowEnd = std::chrono::steady_clock::now();
+            if (nowEnd < nextTick) {
+                std::this_thread::sleep_until(nextTick);
+            } else if (nowEnd - nextTick > blockDuration * 2) {
+                mixer_.recordUnderrun();
+                nextTick = nowEnd;
+            }
+        }
+
+        localStreams.clear();
+        localAppStreams.clear();
+    }
+
     WasapiStream* getOrOpenStream(const std::string& key, const std::string& endpointId, bool isRender, bool isLoopback) {
         auto it = streams_.find(key);
         if (it != streams_.end()) {
@@ -848,10 +1757,38 @@ private:
         return raw;
     }
 
+    WasapiProcessLoopbackStream* getOrOpenAppStream(const std::string& key, uint32_t pid) {
+        auto it = appStreams_.find(key);
+        if (it != appStreams_.end()) {
+            return it->second.get();
+        }
+        auto s = std::make_unique<WasapiProcessLoopbackStream>();
+        if (!s->open(mainMmdevapi_, pid)) {
+            return nullptr;
+        }
+        WasapiProcessLoopbackStream* raw = s.get();
+        appStreams_.emplace(key, std::move(s));
+        return raw;
+    }
+
     bool dryRun_ = false;
     uint64_t virtualSeq_ = 0;
+    MmdevapiLoader mainMmdevapi_;
+
+    mutable std::mutex devicesMutex_;
     std::map<std::string, DeviceEntry> devices_;
+
     std::map<std::string, std::unique_ptr<WasapiStream>> streams_;
+    std::map<std::string, std::unique_ptr<WasapiProcessLoopbackStream>> appStreams_;
+
+    RealtimeAudioMixer mixer_;
+    mutable std::mutex busRingsMutex_;
+    std::map<std::string, std::shared_ptr<PcmRingBuffer>> busRings_;
+
+    std::mutex lifecycleMutex_;
+    std::atomic<bool> mixerRunning_{false};
+    std::atomic<bool> mixerStopRequested_{false};
+    std::thread mixerThread_;
 };
 
 } // namespace

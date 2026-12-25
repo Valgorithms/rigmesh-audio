@@ -1,4 +1,5 @@
 #include "audio_engine_protocol.h"
+#include "realtime_mixer.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -9,8 +10,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -18,9 +21,12 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -434,9 +440,124 @@ std::vector<AudioDeviceRecord> makeSimulatedDevices() {
 
 struct DeviceEntry {
     AudioDeviceRecord record;
-    std::unique_ptr<PcmRingBuffer> ring;
+    std::shared_ptr<PcmRingBuffer> ring;
     double synthPhase = 0.0;
 };
+
+std::string sanitizePulseSinkName(std::string_view raw, uint64_t seq) {
+    std::string cleaned;
+    cleaned.reserve(std::min<size_t>(raw.size(), 48u) + 16u);
+    for (char ch : raw) {
+        if (cleaned.size() >= 48u) {
+            break;
+        }
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            cleaned.push_back(static_cast<char>(c));
+        } else if (cleaned.empty() || cleaned.back() != '_') {
+            cleaned.push_back('_');
+        }
+    }
+    while (!cleaned.empty() && cleaned.back() == '_') {
+        cleaned.pop_back();
+    }
+    if (cleaned.empty()) {
+        cleaned = "rigmesh_virtual";
+    }
+    return "rigmesh_" + cleaned + "_" + std::to_string(seq);
+}
+
+std::string stripQuotedValue(std::string_view raw) {
+    std::string_view sv = trimAscii(raw);
+    if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+        sv = sv.substr(1, sv.size() - 2);
+    }
+    std::string out;
+    out.reserve(sv.size());
+    for (char ch : sv) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c >= 0x20u && c != 0x7Fu) {
+            out.push_back(ch);
+        }
+    }
+    // Strip directory prefixes if an app reports a full binary path.
+    const size_t slash = out.find_last_of("/\\");
+    if (slash != std::string::npos && slash + 1 < out.size()) {
+        out = out.substr(slash + 1);
+    }
+    return out;
+}
+
+std::vector<AudioDeviceRecord> enumeratePulseSinkInputs(std::string_view osEnv) {
+    std::vector<AudioDeviceRecord> out;
+    std::string raw;
+    if (!runExecCapture({"pactl", "list", "sink-inputs"}, raw) || raw.empty()) {
+        return out;
+    }
+
+    std::istringstream iss(raw);
+    std::string line;
+    bool inBlock = false;
+    std::string sinkInputId;
+    std::string appName;
+    int channels = static_cast<int>(kAudioChannels);
+    int sampleRate = static_cast<int>(kAudioSampleRate);
+
+    auto flush = [&]() {
+        if (!inBlock || sinkInputId.empty()) {
+            return;
+        }
+        AudioDeviceRecord rec{};
+        rec.id = "pulse:app:" + sinkInputId;
+        rec.name = (appName.empty() ? ("Audio App #" + sinkInputId) : appName) + " (App)";
+        rec.direction = "loopback";
+        rec.kind = "app_loopback";
+        rec.channels = channels;
+        rec.sampleRate = sampleRate;
+        rec.bitDepth = 16;
+        rec.isDefault = false;
+        rec.isExclusiveCapable = false;
+        rec.isVirtual = false;
+        rec.backend = "linux-pulse-app";
+        rec.provenance = "measured";
+        rec.osEnv = std::string(osEnv);
+        out.push_back(std::move(rec));
+
+        inBlock = false;
+        sinkInputId.clear();
+        appName.clear();
+        channels = static_cast<int>(kAudioChannels);
+        sampleRate = static_cast<int>(kAudioSampleRate);
+    };
+
+    while (std::getline(iss, line)) {
+        const std::string_view trimmed = trimAscii(line);
+        constexpr std::string_view kHeader = "Sink Input #";
+        if (trimmed.rfind(kHeader, 0) == 0) {
+            flush();
+            const std::string_view idPart = trimAscii(trimmed.substr(kHeader.size()));
+            int parsedId = 0;
+            if (parseBoundedInt(idPart, 0, 2000000000, parsedId)) {
+                inBlock = true;
+                sinkInputId = std::to_string(parsedId);
+            }
+            continue;
+        }
+        if (!inBlock) {
+            continue;
+        }
+        constexpr std::string_view kSpecPrefix = "Sample Specification:";
+        constexpr std::string_view kAppNamePrefix = "application.name =";
+        if (trimmed.rfind(kSpecPrefix, 0) == 0) {
+            parsePulseSampleSpec(trimmed.substr(kSpecPrefix.size()), channels, sampleRate);
+        } else if (trimmed.rfind(kAppNamePrefix, 0) == 0) {
+            appName = stripQuotedValue(trimmed.substr(kAppNamePrefix.size()));
+        }
+    }
+    flush();
+    return out;
+}
 
 std::string detectLinuxOsEnv() {
     std::ifstream file("/proc/sys/kernel/osrelease");
@@ -459,8 +580,10 @@ public:
     }
 
     ~AudioEngineLinux() {
-        // Destroy all streams before PulseSimpleLoader calls dlclose().
+        stopMixer();
+        // Destroy all streams before unloading virtual sinks and dlclose().
         streams_.clear();
+        unloadVirtualModules();
     }
 
     void refreshDevices() {
@@ -473,18 +596,7 @@ public:
         if (discovered.empty()) {
             discovered = makeSimulatedDevices();
         }
-        for (auto& rec : discovered) {
-            rec.osEnv = osEnv_;
-            auto it = devices_.find(rec.id);
-            if (it == devices_.end()) {
-                DeviceEntry entry{};
-                entry.record = rec;
-                entry.ring = std::make_unique<PcmRingBuffer>();
-                devices_.emplace(rec.id, std::move(entry));
-            } else {
-                it->second.record = rec;
-            }
-        }
+        mergeDiscoveredDevices(discovered);
     }
 
     std::string handleCommand(std::string_view rawLine, bool& shouldQuit) {
@@ -500,17 +612,29 @@ public:
         }
         if (cmd == kCmdQuit) {
             shouldQuit = true;
+            stopMixer();
             streams_.clear();
+            unloadVirtualModules();
             return std::string(kReplyBye);
         }
         if (cmd == kCmdDevices) {
             refreshDevices();
             std::vector<AudioDeviceRecord> list;
-            list.reserve(devices_.size());
-            for (const auto& kv : devices_) {
-                list.push_back(kv.second.record);
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                list.reserve(devices_.size());
+                for (const auto& kv : devices_) {
+                    list.push_back(kv.second.record);
+                }
             }
             return std::string(kReplyOkPrefix) + devicesToJsonArray(list);
+        }
+        if (cmd == kCmdApps) {
+            std::vector<AudioDeviceRecord> apps;
+            if (!dryRun_) {
+                apps = enumeratePulseSinkInputs(osEnv_);
+            }
+            return std::string(kReplyOkPrefix) + devicesToJsonArray(apps);
         }
         if (cmd == kCmdCreateVirtual) {
             const std::string_view dir = nextToken(rest);
@@ -522,7 +646,32 @@ public:
                 name.empty() || name.size() > kMaxVirtualNameBytes) {
                 return "ERR invalid_create_virtual_args";
             }
-            const std::string id = "virtual:" + std::to_string(++virtualSeq_);
+            const uint64_t seq = ++virtualSeq_;
+            std::string id = "virtual:" + std::to_string(seq);
+            std::string backend = "virtual";
+            std::string provenance = "simulated";
+
+            if (!dryRun_) {
+                const std::string safeName = sanitizePulseSinkName(name, seq);
+                std::string modOut;
+                if (runExecCapture(
+                        {"pactl", "load-module", "module-null-sink",
+                         "sink_name=" + safeName,
+                         "sink_properties=device.description=" + safeName},
+                        modOut)) {
+                    int modId = -1;
+                    if (parseBoundedInt(trimAscii(modOut), 0, 2000000000, modId)) {
+                        {
+                            std::lock_guard<std::mutex> lock(modulesMutex_);
+                            loadedPulseModules_.push_back(modId);
+                        }
+                        id = "pulse:sink:" + safeName;
+                        backend = "linux-pulse";
+                        provenance = "measured";
+                    }
+                }
+            }
+
             AudioDeviceRecord rec{};
             rec.id = id;
             rec.name = std::string(name);
@@ -532,14 +681,17 @@ public:
             rec.sampleRate = static_cast<int>(kAudioSampleRate);
             rec.isDefault = false;
             rec.isVirtual = true;
-            rec.backend = "virtual";
-            rec.provenance = "simulated";
+            rec.backend = backend;
+            rec.provenance = provenance;
             rec.osEnv = osEnv_;
 
             DeviceEntry entry{};
             entry.record = rec;
-            entry.ring = std::make_unique<PcmRingBuffer>();
-            devices_.emplace(id, std::move(entry));
+            entry.ring = std::make_shared<PcmRingBuffer>();
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                devices_.emplace(id, std::move(entry));
+            }
             return std::string(kReplyOkPrefix) + deviceToJson(rec);
         }
         if (cmd == kCmdReadPcm) {
@@ -558,14 +710,22 @@ public:
                 return "ERR invalid_read_pcm_args";
             }
             const std::string id(idTok);
-            auto it = devices_.find(id);
-            if (it == devices_.end()) {
-                return "ERR unknown_device";
+            std::shared_ptr<PcmRingBuffer> ring;
+            std::string backend;
+            double synthPhase = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                auto it = devices_.find(id);
+                if (it == devices_.end()) {
+                    return "ERR unknown_device";
+                }
+                ring = it->second.ring;
+                backend = it->second.record.backend;
+                synthPhase = it->second.synthPhase;
             }
             if (frames == 0) {
                 return std::string(kReplyOkPrefix);
             }
-            DeviceEntry& dev = it->second;
             const size_t totalSamples = static_cast<size_t>(frames) * static_cast<size_t>(channels);
             std::vector<int16_t> pcm(totalSamples, 0);
 
@@ -577,16 +737,21 @@ public:
                 if (!stream || !stream->read(pcm.data(), pcm.size() * sizeof(int16_t))) {
                     return "ERR pulse_read_failed";
                 }
-                dev.ring->setMeter(measureS16(pcm.data(), pcm.size()));
-            } else if (dev.record.backend == "virtual" && id.rfind("virtual:", 0) == 0) {
-                dev.ring->read(pcm.data(), pcm.size());
+                ring->setMeter(measureS16(pcm.data(), pcm.size()));
+            } else if (backend == "virtual" && id.rfind("virtual:", 0) == 0) {
+                ring->read(pcm.data(), pcm.size());
             } else {
-                const size_t got = dev.ring->read(pcm.data(), pcm.size());
+                const size_t got = ring->read(pcm.data(), pcm.size());
                 if (got == 0) {
                     generateSyntheticSineS16(
                         pcm.data(), static_cast<size_t>(frames), static_cast<size_t>(channels),
-                        static_cast<uint32_t>(rate), dev.synthPhase, 440.0, 0.25);
-                    dev.ring->setMeter(measureS16(pcm.data(), pcm.size()));
+                        static_cast<uint32_t>(rate), synthPhase, 440.0, 0.25);
+                    ring->setMeter(measureS16(pcm.data(), pcm.size()));
+                    std::lock_guard<std::mutex> lock(devicesMutex_);
+                    auto it = devices_.find(id);
+                    if (it != devices_.end()) {
+                        it->second.synthPhase = synthPhase;
+                    }
                 }
             }
 
@@ -608,9 +773,14 @@ public:
                 return "ERR invalid_write_pcm_args";
             }
             const std::string id(idTok);
-            auto it = devices_.find(id);
-            if (it == devices_.end()) {
-                return "ERR unknown_device";
+            std::shared_ptr<PcmRingBuffer> ring;
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                auto it = devices_.find(id);
+                if (it == devices_.end()) {
+                    return "ERR unknown_device";
+                }
+                ring = it->second.ring;
             }
             std::vector<uint8_t> bytes;
             if (!base64Decode(b64Tok, bytes) || bytes.empty()) {
@@ -623,7 +793,6 @@ public:
             std::vector<int16_t> pcm;
             decodeS16Le(bytes.data(), bytes.size(), pcm);
 
-            DeviceEntry& dev = it->second;
             const bool isPulseSink = !dryRun_ && pulse_.available() && id.rfind("pulse:sink:", 0) == 0;
             if (isPulseSink) {
                 const std::string pulseName = id.substr(11);
@@ -632,9 +801,9 @@ public:
                 if (!stream || !stream->write(pcm.data(), pcm.size() * sizeof(int16_t))) {
                     return "ERR pulse_write_failed";
                 }
-                dev.ring->setMeter(measureS16(pcm.data(), pcm.size()));
+                ring->setMeter(measureS16(pcm.data(), pcm.size()));
             } else {
-                dev.ring->write(pcm.data(), pcm.size());
+                ring->write(pcm.data(), pcm.size());
             }
             return "OK bytes=" + std::to_string(bytes.size());
         }
@@ -643,30 +812,185 @@ public:
             if (idTok.empty() || !trimAscii(rest).empty()) {
                 return "ERR invalid_meters_args";
             }
-            auto it = devices_.find(std::string(idTok));
-            if (it == devices_.end()) {
-                return "ERR unknown_device";
+            std::shared_ptr<PcmRingBuffer> ring;
+            {
+                std::lock_guard<std::mutex> lock(devicesMutex_);
+                auto it = devices_.find(std::string(idTok));
+                if (it == devices_.end()) {
+                    return "ERR unknown_device";
+                }
+                ring = it->second.ring;
             }
-            return std::string(kReplyOkPrefix) + meterToJson(it->second.ring->meter());
+            return std::string(kReplyOkPrefix) + meterToJson(ring->meter());
+        }
+        if (cmd == kCmdSyncMixer) {
+            const std::string_view json = trimAscii(rest);
+            MixerConfig cfg;
+            std::string err;
+            if (!parseMixerConfigJson(json, cfg, &err)) {
+                return "ERR invalid_mixer_config " + err;
+            }
+            mixer_.applyConfig(cfg);
+            {
+                std::lock_guard<std::mutex> lock(busRingsMutex_);
+                std::set<std::string> active;
+                for (const auto& b : cfg.buses) {
+                    if (!b.busId.empty()) {
+                        active.insert(b.busId);
+                        busRings_.try_emplace(b.busId, std::make_shared<PcmRingBuffer>());
+                    }
+                }
+                for (auto it = busRings_.begin(); it != busRings_.end();) {
+                    if (active.count(it->first) == 0) {
+                        it = busRings_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            const bool running = mixerRunning_.load(std::memory_order_acquire);
+            return "OK {\"synced\":true,\"strips\":" + std::to_string(cfg.strips.size()) +
+                   ",\"buses\":" + std::to_string(cfg.buses.size()) +
+                   ",\"running\":" + (running ? "true" : "false") + "}";
+        }
+        if (cmd == kCmdMixerStart) {
+            startMixer();
+            return "OK {\"running\":true}";
+        }
+        if (cmd == kCmdMixerStop) {
+            stopMixer();
+            return "OK {\"running\":false}";
+        }
+        if (cmd == kCmdMixerMeters) {
+            return std::string(kReplyOkPrefix) +
+                   mixer_.allMetersJson(mixerRunning_.load(std::memory_order_acquire));
+        }
+        if (cmd == kCmdMixerPanic) {
+            mixer_.panicMute();
+            return "OK {\"master_muted\":true}";
+        }
+        if (cmd == kCmdReadBus) {
+            const std::string_view busTok = nextToken(rest);
+            const std::string_view framesTok = nextToken(rest);
+            const std::string_view rateTok = nextToken(rest);
+            const std::string_view chTok = nextToken(rest);
+            int frames = 0;
+            int rate = 0;
+            int channels = 0;
+            if (busTok.empty() ||
+                !parseBoundedInt(framesTok, 0, static_cast<int>(kMaxIoFrames), frames) ||
+                !parseBoundedInt(rateTok, static_cast<int>(kMinSampleRate), static_cast<int>(kMaxIoSampleRate), rate) ||
+                !parseBoundedInt(chTok, static_cast<int>(kMinChannels), static_cast<int>(kMaxChannels), channels) ||
+                !trimAscii(rest).empty()) {
+                return "ERR invalid_read_bus_args";
+            }
+            std::shared_ptr<PcmRingBuffer> ring;
+            {
+                std::lock_guard<std::mutex> lock(busRingsMutex_);
+                auto it = busRings_.find(std::string(busTok));
+                if (it == busRings_.end()) {
+                    return "ERR unknown_bus";
+                }
+                ring = it->second;
+            }
+            if (frames == 0) {
+                return std::string(kReplyOkPrefix);
+            }
+            const size_t reqFrames = static_cast<size_t>(frames);
+            const size_t reqCh = static_cast<size_t>(channels);
+            std::vector<int16_t> outPcm(reqFrames * reqCh, 0);
+            if (reqCh == kAudioChannels) {
+                ring->read(outPcm.data(), outPcm.size());
+            } else {
+                std::vector<int16_t> stereo(reqFrames * kAudioChannels, 0);
+                ring->read(stereo.data(), stereo.size());
+                for (size_t f = 0; f < reqFrames; ++f) {
+                    const int16_t l = stereo[f * 2];
+                    const int16_t r = stereo[f * 2 + 1];
+                    if (reqCh == 1) {
+                        outPcm[f] = static_cast<int16_t>((static_cast<int>(l) + static_cast<int>(r)) / 2);
+                    } else {
+                        outPcm[f * reqCh] = l;
+                        outPcm[f * reqCh + 1] = r;
+                    }
+                }
+            }
+            std::vector<uint8_t> bytes;
+            encodeS16Le(outPcm.data(), outPcm.size(), bytes);
+            return std::string(kReplyOkPrefix) + base64Encode(bytes.data(), bytes.size());
         }
         return "ERR unknown_command";
     }
 
 private:
-    PulseSimpleStream* getOrOpenPulseStream(
-        const std::string& key,
+    void mergeDiscoveredDevices(std::vector<AudioDeviceRecord>& discovered) {
+        std::lock_guard<std::mutex> lock(devicesMutex_);
+        for (auto& rec : discovered) {
+            rec.osEnv = osEnv_;
+            auto it = devices_.find(rec.id);
+            if (it == devices_.end()) {
+                DeviceEntry entry{};
+                entry.record = rec;
+                entry.ring = std::make_shared<PcmRingBuffer>();
+                devices_.emplace(rec.id, std::move(entry));
+            } else {
+                it->second.record = rec;
+            }
+        }
+    }
+
+    std::shared_ptr<PcmRingBuffer> findDeviceRing(const std::string& id) const {
+        std::lock_guard<std::mutex> lock(devicesMutex_);
+        auto it = devices_.find(id);
+        return (it != devices_.end()) ? it->second.ring : nullptr;
+    }
+
+    std::shared_ptr<PcmRingBuffer> getOrCreateBusRing(const std::string& busId) {
+        std::lock_guard<std::mutex> lock(busRingsMutex_);
+        auto [it, _] = busRings_.try_emplace(busId, std::make_shared<PcmRingBuffer>());
+        return it->second;
+    }
+
+    void unloadVirtualModules() {
+        std::vector<int> ids;
+        {
+            std::lock_guard<std::mutex> lock(modulesMutex_);
+            ids.swap(loadedPulseModules_);
+        }
+        for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+            std::string ignored;
+            runExecCapture({"pactl", "unload-module", std::to_string(*it)}, ignored);
+        }
+    }
+
+    void startMixer() {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        if (mixerRunning_.load(std::memory_order_acquire)) {
+            return;
+        }
+        mixerStopRequested_.store(false, std::memory_order_release);
+        mixerRunning_.store(true, std::memory_order_release);
+        mixerThread_ = std::thread([this]() { mixerLoop(); });
+    }
+
+    void stopMixer() {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        if (!mixerRunning_.load(std::memory_order_acquire) && !mixerThread_.joinable()) {
+            return;
+        }
+        mixerStopRequested_.store(true, std::memory_order_release);
+        if (mixerThread_.joinable()) {
+            mixerThread_.join();
+        }
+        mixerRunning_.store(false, std::memory_order_release);
+    }
+
+    std::unique_ptr<PulseSimpleStream> openPulseStream(
         const std::string& pulseName,
         uint32_t rate,
         uint8_t channels,
         bool isPlayback
     ) {
-        auto it = streams_.find(key);
-        if (it != streams_.end()) {
-            if (it->second->matches(rate, channels, isPlayback)) {
-                return it->second.get();
-            }
-            streams_.erase(it);
-        }
         if (!pulse_.available()) {
             return nullptr;
         }
@@ -695,7 +1019,190 @@ private:
         if (!raw) {
             return nullptr;
         }
-        auto stream = std::make_unique<PulseSimpleStream>(pulse_, raw, rate, channels, isPlayback);
+        return std::make_unique<PulseSimpleStream>(pulse_, raw, rate, channels, isPlayback);
+    }
+
+    void mixerLoop() {
+        std::map<std::string, std::unique_ptr<PulseSimpleStream>> localStreams;
+        std::map<std::string, std::chrono::steady_clock::time_point> retryAfter;
+
+        auto nextTick = std::chrono::steady_clock::now();
+        std::vector<int16_t> s16Buf;
+        std::map<std::string, std::vector<float>> stripInputs;
+        std::map<std::string, std::vector<float>> busOutputs;
+
+        while (!mixerStopRequested_.load(std::memory_order_acquire)) {
+            const uint32_t sampleRate = mixer_.sampleRateHz();
+            const size_t blockFrames = std::clamp<size_t>(
+                mixer_.blockSizeFrames(), 32u, kMaxIoFrames);
+            const size_t totalSamples = blockFrames * kAudioChannels;
+            const auto blockDuration = std::chrono::microseconds(
+                static_cast<int64_t>((static_cast<double>(blockFrames) * 1000000.0) /
+                                     static_cast<double>(sampleRate)));
+            const auto nowStart = std::chrono::steady_clock::now();
+            nextTick += blockDuration;
+
+            const auto stripBindings = mixer_.snapshotStripBindings();
+            const auto busBindings = mixer_.snapshotBusBindings();
+
+            std::set<std::string> activeStreamKeys;
+            for (const auto& [_, devId] : stripBindings) {
+                if (devId.rfind("pulse:source:", 0) == 0) {
+                    activeStreamKeys.insert(devId);
+                }
+            }
+            for (const auto& [_, devId] : busBindings) {
+                if (devId.rfind("pulse:sink:", 0) == 0) {
+                    activeStreamKeys.insert(devId);
+                }
+            }
+            for (auto it = localStreams.begin(); it != localStreams.end();) {
+                if (activeStreamKeys.count(it->first) == 0) {
+                    it = localStreams.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            s16Buf.resize(totalSamples);
+            stripInputs.clear();
+            busOutputs.clear();
+
+            for (const auto& [stripId, srcDevId] : stripBindings) {
+                if (srcDevId.empty()) {
+                    continue;
+                }
+                std::fill(s16Buf.begin(), s16Buf.end(), static_cast<int16_t>(0));
+                bool filled = false;
+
+                if (!dryRun_ && pulse_.available() && srcDevId.rfind("pulse:source:", 0) == 0) {
+                    const std::string pulseName = srcDevId.substr(13);
+                    auto it = localStreams.find(srcDevId);
+                    if (it != localStreams.end() &&
+                        !it->second->matches(sampleRate, static_cast<uint8_t>(kAudioChannels), false)) {
+                        localStreams.erase(it);
+                        it = localStreams.end();
+                    }
+                    if (it == localStreams.end()) {
+                        auto rIt = retryAfter.find(srcDevId);
+                        if (rIt == retryAfter.end() || nowStart >= rIt->second) {
+                            auto s = openPulseStream(pulseName, sampleRate, static_cast<uint8_t>(kAudioChannels), false);
+                            if (s) {
+                                it = localStreams.emplace(srcDevId, std::move(s)).first;
+                                retryAfter.erase(srcDevId);
+                            } else {
+                                retryAfter[srcDevId] = nowStart + std::chrono::seconds(2);
+                            }
+                        }
+                    }
+                    if (it != localStreams.end()) {
+                        filled = it->second->read(s16Buf.data(), s16Buf.size() * sizeof(int16_t));
+                        if (!filled) {
+                            localStreams.erase(it);
+                            retryAfter[srcDevId] = nowStart + std::chrono::seconds(2);
+                        }
+                    }
+                } else {
+                    auto ring = findDeviceRing(srcDevId);
+                    if (ring) {
+                        const size_t got = ring->read(s16Buf.data(), totalSamples);
+                        if (got > 0) {
+                            filled = true;
+                            if (got < totalSamples) {
+                                mixer_.recordUnderrun();
+                            }
+                        }
+                    }
+                }
+
+                if (filled) {
+                    auto& fVec = stripInputs[stripId];
+                    fVec.resize(totalSamples);
+                    s16ToFloatBuffer(s16Buf.data(), fVec.data(), totalSamples);
+                }
+            }
+
+            mixer_.processStereoBlock(stripInputs, blockFrames, busOutputs);
+
+            for (const auto& [busId, floatBuf] : busOutputs) {
+                if (floatBuf.size() < totalSamples) {
+                    continue;
+                }
+                floatToS16Buffer(floatBuf.data(), s16Buf.data(), totalSamples);
+                auto busRing = getOrCreateBusRing(busId);
+                if (busRing) {
+                    busRing->write(s16Buf.data(), totalSamples);
+                }
+
+                auto bindIt = busBindings.find(busId);
+                if (bindIt == busBindings.end() || bindIt->second.empty()) {
+                    continue;
+                }
+                const std::string& dstDevId = bindIt->second;
+                if (!dryRun_ && pulse_.available() && dstDevId.rfind("pulse:sink:", 0) == 0) {
+                    const std::string pulseName = dstDevId.substr(11);
+                    auto it = localStreams.find(dstDevId);
+                    if (it != localStreams.end() &&
+                        !it->second->matches(sampleRate, static_cast<uint8_t>(kAudioChannels), true)) {
+                        localStreams.erase(it);
+                        it = localStreams.end();
+                    }
+                    if (it == localStreams.end()) {
+                        auto rIt = retryAfter.find(dstDevId);
+                        if (rIt == retryAfter.end() || nowStart >= rIt->second) {
+                            auto s = openPulseStream(pulseName, sampleRate, static_cast<uint8_t>(kAudioChannels), true);
+                            if (s) {
+                                it = localStreams.emplace(dstDevId, std::move(s)).first;
+                                retryAfter.erase(dstDevId);
+                            } else {
+                                retryAfter[dstDevId] = nowStart + std::chrono::seconds(2);
+                            }
+                        }
+                    }
+                    if (it != localStreams.end()) {
+                        if (!it->second->write(s16Buf.data(), s16Buf.size() * sizeof(int16_t))) {
+                            localStreams.erase(it);
+                            retryAfter[dstDevId] = nowStart + std::chrono::seconds(2);
+                        }
+                    }
+                } else {
+                    auto ring = findDeviceRing(dstDevId);
+                    if (ring) {
+                        ring->write(s16Buf.data(), totalSamples);
+                    }
+                }
+            }
+
+            const auto nowEnd = std::chrono::steady_clock::now();
+            if (nowEnd < nextTick) {
+                std::this_thread::sleep_until(nextTick);
+            } else if (nowEnd - nextTick > blockDuration * 2) {
+                mixer_.recordUnderrun();
+                nextTick = nowEnd;
+            }
+        }
+
+        localStreams.clear();
+    }
+
+    PulseSimpleStream* getOrOpenPulseStream(
+        const std::string& key,
+        const std::string& pulseName,
+        uint32_t rate,
+        uint8_t channels,
+        bool isPlayback
+    ) {
+        auto it = streams_.find(key);
+        if (it != streams_.end()) {
+            if (it->second->matches(rate, channels, isPlayback)) {
+                return it->second.get();
+            }
+            streams_.erase(it);
+        }
+        auto stream = openPulseStream(pulseName, rate, channels, isPlayback);
+        if (!stream) {
+            return nullptr;
+        }
         PulseSimpleStream* out = stream.get();
         streams_.emplace(key, std::move(stream));
         return out;
@@ -705,8 +1212,22 @@ private:
     bool dryRun_ = false;
     std::string osEnv_;
     uint64_t virtualSeq_ = 0;
+
+    mutable std::mutex devicesMutex_;
     std::map<std::string, DeviceEntry> devices_;
     std::map<std::string, std::unique_ptr<PulseSimpleStream>> streams_;
+
+    std::mutex modulesMutex_;
+    std::vector<int> loadedPulseModules_;
+
+    RealtimeAudioMixer mixer_;
+    mutable std::mutex busRingsMutex_;
+    std::map<std::string, std::shared_ptr<PcmRingBuffer>> busRings_;
+
+    std::mutex lifecycleMutex_;
+    std::atomic<bool> mixerRunning_{false};
+    std::atomic<bool> mixerStopRequested_{false};
+    std::thread mixerThread_;
 };
 
 } // namespace
