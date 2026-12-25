@@ -1,0 +1,176 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+
+use Valgorithms\Rigmesh\Audio\Codec\AudioJitterBuffer;
+use Valgorithms\Rigmesh\Audio\Codec\AudioPacketCodec;
+use Valgorithms\Rigmesh\Audio\Driver\VirtualAudioDriver;
+use Valgorithms\Rigmesh\Audio\Dsp\AudioMixerEngine;
+use Valgorithms\Rigmesh\Audio\Dsp\ImaAdpcmCodec;
+use Valgorithms\Rigmesh\Audio\Dsp\PcmMath;
+use Valgorithms\Rigmesh\Audio\Model\AudioFrame;
+use Valgorithms\Rigmesh\Audio\Model\AudioSampleFormat;
+use Valgorithms\Rigmesh\Audio\Recording\WavRecorder;
+use Valgorithms\Rigmesh\Audio\Scene\AudioSceneManager;
+use Valgorithms\Rigmesh\Protocol\Dto\AudioDeviceDescriptor;
+use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+
+$cmd = $argv[1] ?? 'state';
+$driver = new VirtualAudioDriver();
+$mixer = AudioMixerEngine::createDefaultStudio();
+
+function runMixDemo(VirtualAudioDriver $driver, AudioMixerEngine $mixer): array
+{
+    $frames = 480;
+    $sr = 48_000;
+    $driver->setToneGenerator('mic-1', 440.0, 0.4);
+    $driver->setToneGenerator('virt-chat', 1_000.0, 0.35);
+
+    $in1Pcm = $driver->readPcm('mic-1', $frames, $sr, 2);
+    $virt3Pcm = $driver->readPcm('virt-chat', $frames, $sr, 2);
+    $driver->clearToneGenerator('mic-1');
+    $driver->clearToneGenerator('virt-chat');
+
+    // Warm up gate/comp envelopes over 4 blocks so IN1 opens cleanly.
+    $buses = [];
+    for ($i = 0; $i < 4; $i++) {
+        $buses = $mixer->processBlock([
+            'IN1' => PcmMath::s16leToFloats($in1Pcm),
+            'VIRT3' => PcmMath::s16leToFloats($virt3Pcm),
+        ], $frames);
+    }
+
+    // Isolate VIRT3 only on a fresh studio instance (avoiding IN1 HPF ring-down tail)
+    // to confirm mix-minus blocks VIRT3 from B2 while allowing it on B1.
+    $isolated = AudioMixerEngine::createDefaultStudio();
+    $mixMinusCheck = $isolated->processBlock([
+        'VIRT3' => PcmMath::s16leToFloats($virt3Pcm),
+    ], $frames);
+    $b1Meter = PcmMath::measureInterleavedStereo($mixMinusCheck['B1']);
+    $b2Meter = PcmMath::measureInterleavedStereo($mixMinusCheck['B2']);
+
+    $b1Pcm = PcmMath::floatsToS16le($buses['B1']);
+    $enc = new ImaAdpcmCodec();
+    $adpcm = $enc->encodeStereoBlock($b1Pcm);
+    $rmad = AudioPacketCodec::encode(new AudioFrame(
+        streamId: 1,
+        seq: 0,
+        codec: AudioSampleFormat::ImaAdpcm,
+        sampleRateHz: $sr,
+        channels: 2,
+        frameCount: $frames,
+        ptsUs: 0,
+        flags: 0,
+        payload: $adpcm,
+    ));
+    $decodedFrame = AudioPacketCodec::decode($rmad);
+    $decodedPcm = ImaAdpcmCodec::decodeStereoBlock($decodedFrame->payload);
+
+    return [
+        'schema' => 'rigmesh.audio.mix_demo.v1',
+        'provenance' => Provenance::Simulated->value,
+        'hardware_io' => Provenance::Untested->value,
+        'frames' => $frames,
+        'sample_rate_hz' => $sr,
+        'b1_stream_with_virt3_only_peak_db' => round($b1Meter->peakDb, 3),
+        'b2_mix_minus_with_virt3_only_peak_db' => round($b2Meter->peakDb, 3),
+        'mix_minus_blocked' => $b2Meter->peakDb <= -95.0 && $b1Meter->peakDb > -30.0,
+        'pcm16_bytes' => strlen($b1Pcm),
+        'ima_adpcm_bytes' => strlen($adpcm),
+        'rmad_packet_bytes' => strlen($rmad),
+        'decoded_pcm16_bytes' => strlen($decodedPcm),
+        'meters' => $mixer->meters(),
+    ];
+}
+
+function runSelftest(VirtualAudioDriver $driver, AudioMixerEngine $mixer): array
+{
+    $checks = [];
+    $demo = runMixDemo($driver, $mixer);
+    $checks['mix_minus'] = $demo['mix_minus_blocked'] === true;
+    $checks['rmad_codec'] = $demo['decoded_pcm16_bytes'] === $demo['pcm16_bytes'];
+
+    $jb = new AudioJitterBuffer(capacity: 16, targetDepth: 1);
+    $f0 = new AudioFrame(1, 0, AudioSampleFormat::S16le, 48_000, 2, 4, 0, 0, str_repeat("\x00\x10", 8));
+    $f2 = new AudioFrame(1, 2, AudioSampleFormat::S16le, 48_000, 2, 4, 83, 0, str_repeat("\x00\x20", 8));
+    $jb->push($f2);
+    $jb->push($f0);
+    $p0 = $jb->pop();
+    $p1 = $jb->pop();
+    $p2 = $jb->pop();
+    $checks['jitter_buffer_plc'] = ($p0?->seq === 0 && $p1?->seq === 1 && $p1->isDiscontinuity() && $p2?->seq === 2);
+
+    $tmpBase = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-audio-selftest-' . bin2hex(random_bytes(4));
+    try {
+        $recorder = new WavRecorder($tmpBase . DIRECTORY_SEPARATOR . 'rec');
+        $recorder->start('check', ['B3'], 48_000, 2, AudioSampleFormat::S16le);
+        $recorder->writeTrack('B3', str_repeat("\x00\x00\x00\x00", 480));
+        $summary = $recorder->stop();
+        $checks['wav_recorder'] = ($summary['total_frames'] === 480 && $summary['tracks']['B3']['file_bytes'] === 44 + 1920);
+
+        $scenes = new AudioSceneManager($tmpBase . DIRECTORY_SEPARATOR . 'scenes');
+        $scenes->applyScene('privacy-mute', $mixer);
+        $checks['scene_privacy_mute'] = $mixer->isMasterMuted() === true;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($tmpBase, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir() && !$entry->isLink()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($tmpBase);
+    }
+
+    $mixer->panicMuteAll();
+    $checks['panic_mute'] = $mixer->isMasterMuted() && ($mixer->getStrip('IN1')?->muted ?? false) && ($mixer->getBus('A1')?->muted ?? false);
+    $allOk = !in_array(false, $checks, true);
+
+    return [
+        'schema' => 'rigmesh.audio.selftest.v1',
+        'ok' => $allOk,
+        'provenance' => Provenance::Measured->value,
+        'driver_provenance' => $driver->provenance()->value,
+        'hardware_io' => Provenance::Untested->value,
+        'checks' => $checks,
+    ];
+}
+
+$exitCode = 0;
+$payload = match ($cmd) {
+    'devices' => [
+        'schema' => 'rigmesh.audio.devices.v1',
+        'driver' => $driver->driverName(),
+        'provenance' => $driver->provenance()->value,
+        'devices' => array_map(static fn (AudioDeviceDescriptor $d): array => $d->toArray(), $driver->listDevices()),
+    ],
+    'mix-demo' => runMixDemo($driver, $mixer),
+    'selftest' => (static function () use ($driver, $mixer, &$exitCode): array {
+        $res = runSelftest($driver, $mixer);
+        if (!$res['ok']) {
+            $exitCode = 1;
+        }
+
+        return $res;
+    })(),
+    default => $mixer->stateDescriptor(
+        devices: $driver->listDevices(),
+        recorderState: ['active' => false],
+        provenance: $driver->provenance(),
+    )->toArray(),
+};
+
+echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+exit($exitCode);

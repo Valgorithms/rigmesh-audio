@@ -1,0 +1,6 @@
+/vendor/
+composer.lock
+native/audio_engine/build/
+.phpunit.result.cache
+*.wav
+*.tmp
