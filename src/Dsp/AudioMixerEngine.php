@@ -712,4 +712,291 @@ final class AudioMixerEngine
             }
         }
     }
+
+    /**
+     * Bind strips and buses that are unset or reference missing/placeholder device IDs
+     * to discovered hardware, loopback, and virtual cable endpoints without overwriting
+     * any existing valid binding present in $devices.
+     *
+     * @param list<AudioDeviceDescriptor> $devices
+     * @return array{updated_strips: list<string>, updated_buses: list<string>}
+     */
+    public function autoBindHardwareDefaults(array $devices): array
+    {
+        $validIds = [];
+        foreach ($devices as $device) {
+            if ($device->deviceId !== '') {
+                $validIds[$device->deviceId] = true;
+            }
+        }
+
+        $hasValidStripBinding = function (string $channelId) use ($validIds): bool {
+            $strip = $this->strips[$channelId] ?? null;
+            if ($strip === null) {
+                return false;
+            }
+
+            return $strip->sourceDeviceId !== null
+                && $strip->sourceDeviceId !== ''
+                && isset($validIds[$strip->sourceDeviceId]);
+        };
+
+        $hasValidBusBinding = function (string $busId) use ($validIds): bool {
+            $bus = $this->buses[$busId] ?? null;
+            if ($bus === null) {
+                return false;
+            }
+
+            return $bus->outputDeviceId !== null
+                && $bus->outputDeviceId !== ''
+                && isset($validIds[$bus->outputDeviceId]);
+        };
+
+        $updatedStrips = [];
+        $updatedBuses = [];
+
+        $assignStrip = function (string $channelId, ?string $deviceId) use (&$updatedStrips): void {
+            $strip = $this->strips[$channelId] ?? null;
+            if ($strip === null || $strip->sourceDeviceId === $deviceId) {
+                return;
+            }
+            $this->strips[$channelId] = $strip->withUpdates(['source_device_id' => $deviceId]);
+            $updatedStrips[] = $channelId;
+        };
+
+        $assignBus = function (string $busId, ?string $deviceId) use (&$updatedBuses): void {
+            $bus = $this->buses[$busId] ?? null;
+            if ($bus === null || $bus->outputDeviceId === $deviceId) {
+                return;
+            }
+            $this->buses[$busId] = $bus->withUpdates(['output_device_id' => $deviceId]);
+            $updatedBuses[] = $busId;
+        };
+
+        $captureAll = [];
+        $captureNonVirtual = [];
+        $captureSecondary = [];
+        $virtInputs = [];
+        $renderPhysical = [];
+        $renderVirtualCables = [];
+
+        foreach ($devices as $device) {
+            if ($device->deviceId === '') {
+                continue;
+            }
+            $dir = strtolower($device->direction);
+            $kind = strtolower($device->kind);
+            $isVirtualCable = ($device->metadata['is_virtual'] ?? false) === true;
+            $isLoopback = $dir === 'loopback' || $kind === 'loopback' || $kind === 'app_loopback';
+            $isNonPhysical = self::isVirtualForHardware($device);
+
+            if ($dir === 'capture' || $dir === 'input') {
+                $captureAll[] = $device;
+                if (!$isNonPhysical) {
+                    $captureNonVirtual[] = $device;
+                }
+                if (!$isLoopback) {
+                    $captureSecondary[] = $device;
+                }
+            }
+
+            if ($kind === 'app_loopback' || $kind === 'virtual_input') {
+                $virtInputs[] = $device;
+            }
+
+            if ($dir === 'render' || $dir === 'output') {
+                if ($isVirtualCable) {
+                    $renderVirtualCables[] = $device;
+                } elseif (!$isNonPhysical) {
+                    $renderPhysical[] = $device;
+                }
+            }
+        }
+
+        // Seed used capture IDs from any valid existing IN1/IN2 bindings.
+        $usedCaptureIds = [];
+        foreach (['IN1', 'IN2'] as $id) {
+            if ($hasValidStripBinding($id)) {
+                $usedCaptureIds[$this->strips[$id]->sourceDeviceId] = true;
+            }
+        }
+
+        // IN1: default non-virtual capture preferred, else first non-virtual, else default/first any capture.
+        if (isset($this->strips['IN1']) && !$hasValidStripBinding('IN1')) {
+            $chosenIn1 = self::pickDefaultOrFirst($captureNonVirtual, $usedCaptureIds)
+                ?? self::pickDefaultOrFirst($captureAll, $usedCaptureIds)
+                ?? self::pickDefaultOrFirst($captureNonVirtual, [])
+                ?? self::pickDefaultOrFirst($captureAll, []);
+            $assignStrip('IN1', $chosenIn1);
+            if ($chosenIn1 !== null) {
+                $usedCaptureIds[$chosenIn1] = true;
+            }
+        }
+
+        // IN2: secondary non-loopback capture distinct from IN1 (non-virtual preferred).
+        if (isset($this->strips['IN2']) && !$hasValidStripBinding('IN2')) {
+            $in1Id = $this->strips['IN1']->sourceDeviceId ?? null;
+            $excludeForIn2 = $usedCaptureIds;
+            if ($in1Id !== null && $in1Id !== '') {
+                $excludeForIn2[$in1Id] = true;
+            }
+            $secondaryNonVirtual = array_values(array_filter(
+                $captureNonVirtual,
+                static fn (AudioDeviceDescriptor $d): bool => $d->direction !== 'loopback'
+                    && $d->kind !== 'loopback'
+                    && $d->kind !== 'app_loopback',
+            ));
+            $chosenIn2 = self::pickFirstUnused($secondaryNonVirtual, $excludeForIn2)
+                ?? self::pickFirstUnused($captureSecondary, $excludeForIn2);
+            $assignStrip('IN2', $chosenIn2);
+        }
+
+        // IN3: clear unresolvable placeholder.
+        if (isset($this->strips['IN3']) && !$hasValidStripBinding('IN3')) {
+            $assignStrip('IN3', null);
+        }
+
+        // VIRT1..VIRT4: bind sequentially to discovered app_loopback / virtual_input devices.
+        $usedVirtIds = [];
+        $virtStripIds = ['VIRT1', 'VIRT2', 'VIRT3', 'VIRT4'];
+        foreach ($virtStripIds as $id) {
+            if ($hasValidStripBinding($id)) {
+                $usedVirtIds[$this->strips[$id]->sourceDeviceId] = true;
+            }
+        }
+        foreach ($virtStripIds as $id) {
+            if (!isset($this->strips[$id]) || $hasValidStripBinding($id)) {
+                continue;
+            }
+            $chosen = self::pickFirstUnused($virtInputs, $usedVirtIds);
+            $assignStrip($id, $chosen);
+            if ($chosen !== null) {
+                $usedVirtIds[$chosen] = true;
+            }
+        }
+
+        // NET1..NET2 and SFX1: clear unresolvable placeholders.
+        foreach (['NET1', 'NET2', 'SFX1'] as $id) {
+            if (isset($this->strips[$id]) && !$hasValidStripBinding($id)) {
+                $assignStrip($id, null);
+            }
+        }
+
+        // Seed used physical render IDs from any valid existing A1..A3 bindings.
+        $usedRenderIds = [];
+        $hwBusIds = ['A1', 'A2', 'A3'];
+        foreach ($hwBusIds as $id) {
+            if ($hasValidBusBinding($id)) {
+                $usedRenderIds[$this->buses[$id]->outputDeviceId] = true;
+            }
+        }
+
+        // A1: default non-virtual render device (headset/speaker preferred), else first non-virtual render.
+        if (isset($this->buses['A1']) && !$hasValidBusBinding('A1')) {
+            $preferredA1 = array_values(array_filter(
+                $renderPhysical,
+                static fn (AudioDeviceDescriptor $d): bool => in_array(strtolower($d->kind), ['headset', 'speaker'], true),
+            ));
+            $chosenA1 = self::pickDefaultOnly($preferredA1, $usedRenderIds)
+                ?? self::pickDefaultOnly($renderPhysical, $usedRenderIds)
+                ?? self::pickFirstUnused($renderPhysical, $usedRenderIds);
+            $assignBus('A1', $chosenA1);
+            if ($chosenA1 !== null) {
+                $usedRenderIds[$chosenA1] = true;
+            }
+        }
+
+        // A2 and A3: distinct secondary/tertiary non-virtual render devices.
+        foreach (['A2', 'A3'] as $id) {
+            if (!isset($this->buses[$id]) || $hasValidBusBinding($id)) {
+                continue;
+            }
+            $chosen = self::pickFirstUnused($renderPhysical, $usedRenderIds);
+            $assignBus($id, $chosen);
+            if ($chosen !== null) {
+                $usedRenderIds[$chosen] = true;
+            }
+        }
+
+        // B1..B3: bind sequentially to discovered virtual render cables (metadata.is_virtual === true).
+        $usedCableIds = [];
+        $virtBusIds = ['B1', 'B2', 'B3'];
+        foreach ($virtBusIds as $id) {
+            if ($hasValidBusBinding($id)) {
+                $usedCableIds[$this->buses[$id]->outputDeviceId] = true;
+            }
+        }
+        foreach ($virtBusIds as $id) {
+            if (!isset($this->buses[$id]) || $hasValidBusBinding($id)) {
+                continue;
+            }
+            $chosen = self::pickFirstUnused($renderVirtualCables, $usedCableIds);
+            $assignBus($id, $chosen);
+            if ($chosen !== null) {
+                $usedCableIds[$chosen] = true;
+            }
+        }
+
+        // N1: clear unresolvable placeholder.
+        if (isset($this->buses['N1']) && !$hasValidBusBinding('N1')) {
+            $assignBus('N1', null);
+        }
+
+        return [
+            'updated_strips' => $updatedStrips,
+            'updated_buses' => $updatedBuses,
+        ];
+    }
+
+    private static function isVirtualForHardware(AudioDeviceDescriptor $device): bool
+    {
+        if (($device->metadata['is_virtual'] ?? false) === true) {
+            return true;
+        }
+        $dir = strtolower($device->direction);
+        $kind = strtolower($device->kind);
+
+        return in_array($dir, ['loopback', 'virtual', 'network'], true)
+            || in_array($kind, ['loopback', 'app_loopback', 'virtual_input', 'virtual_output', 'soundboard', 'network_stream'], true);
+    }
+
+    /**
+     * @param list<AudioDeviceDescriptor> $candidates
+     * @param array<string, bool> $excludedIds
+     */
+    private static function pickDefaultOnly(array $candidates, array $excludedIds): ?string
+    {
+        foreach ($candidates as $device) {
+            if ($device->isDefault && !isset($excludedIds[$device->deviceId])) {
+                return $device->deviceId;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param list<AudioDeviceDescriptor> $candidates
+     * @param array<string, bool> $excludedIds
+     */
+    private static function pickFirstUnused(array $candidates, array $excludedIds): ?string
+    {
+        foreach ($candidates as $device) {
+            if (!isset($excludedIds[$device->deviceId])) {
+                return $device->deviceId;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param list<AudioDeviceDescriptor> $candidates
+     * @param array<string, bool> $excludedIds
+     */
+    private static function pickDefaultOrFirst(array $candidates, array $excludedIds): ?string
+    {
+        return self::pickDefaultOnly($candidates, $excludedIds)
+            ?? self::pickFirstUnused($candidates, $excludedIds);
+    }
 }

@@ -12,6 +12,7 @@ use Throwable;
 use Valgorithms\Rigmesh\Audio\Codec\AudioJitterBuffer;
 use Valgorithms\Rigmesh\Audio\Codec\AudioPacketCodec;
 use Valgorithms\Rigmesh\Audio\Driver\AudioDriverInterface;
+use Valgorithms\Rigmesh\Audio\Driver\NativeAudioBridgeDriver;
 use Valgorithms\Rigmesh\Audio\Dsp\AudioMixerEngine;
 use Valgorithms\Rigmesh\Audio\Dsp\ImaAdpcmCodec;
 use Valgorithms\Rigmesh\Audio\Dsp\PcmMath;
@@ -254,7 +255,7 @@ final class AudioServer
 
         $op = (string) ($frame->header['op'] ?? '');
         try {
-            return match ($op) {
+            $response = match ($op) {
                 'audio_devices' => $this->handleDevices($peer->peerId, $networkScope),
                 'audio_state' => $this->handleState($peer->peerId, $networkScope),
                 'audio_meters' => $this->handleMeters($peer->peerId, $networkScope),
@@ -276,9 +277,107 @@ final class AudioServer
                 'audio_panic_mute' => $this->handlePanicMute($peer->peerId, $networkScope),
                 default => new Frame(['error' => "unsupported audio op: {$op}"]),
             };
+            if (
+                ($response->header['ok'] ?? false) === true
+                && in_array($op, [
+                    'audio_strip_set',
+                    'audio_bus_set',
+                    'audio_route_set',
+                    'audio_mix_minus',
+                    'audio_scene_load',
+                    'audio_channel_create',
+                    'audio_channel_delete',
+                ], true)
+            ) {
+                $this->syncNativeEngine();
+            }
+
+            return $response;
         } catch (Throwable $e) {
             return new Frame(['error' => PrivacySanitizer::sanitizeString($e->getMessage())]);
         }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function syncNativeEngine(): array
+    {
+        if ($this->driver instanceof NativeAudioBridgeDriver && !$this->driver->isUsingFallback()) {
+            return $this->driver->syncMixer($this->mixer->exportSnapshot());
+        }
+
+        return [
+            'synced' => false,
+            'running' => false,
+            'driver' => $this->driver->driverName(),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function startNativeEngine(): array
+    {
+        if ($this->driver instanceof NativeAudioBridgeDriver && !$this->driver->isUsingFallback()) {
+            $this->driver->syncMixer($this->mixer->exportSnapshot());
+
+            return $this->driver->startMixer();
+        }
+
+        return [
+            'running' => false,
+            'driver' => $this->driver->driverName(),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function stopNativeEngine(): array
+    {
+        if ($this->driver instanceof NativeAudioBridgeDriver && !$this->driver->isUsingFallback()) {
+            return $this->driver->stopMixer();
+        }
+
+        return [
+            'running' => false,
+            'driver' => $this->driver->driverName(),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function liveMeters(): array
+    {
+        if ($this->driver instanceof NativeAudioBridgeDriver && !$this->driver->isUsingFallback()) {
+            $live = $this->driver->mixerMeters();
+            if (is_array($live)) {
+                $base = $this->mixer->meters();
+
+                return [
+                    ...$live,
+                    'strips' => isset($live['strips']) && is_array($live['strips']) ? $live['strips'] : $base['strips'],
+                    'buses' => isset($live['buses']) && is_array($live['buses']) ? $live['buses'] : $base['buses'],
+                    'master_muted' => isset($live['master_muted']) ? (bool) $live['master_muted'] : $base['master_muted'],
+                    'running' => isset($live['running']) ? (bool) $live['running'] : false,
+                    'blocks_processed' => isset($live['blocks_processed']) ? (int) $live['blocks_processed'] : 0,
+                    'underruns' => isset($live['underruns']) ? (int) $live['underruns'] : 0,
+                    'feedback_blocked' => isset($live['feedback_blocked']) ? (int) $live['feedback_blocked'] : 0,
+                    'provenance' => $this->driver->provenance()->value,
+                ];
+            }
+        }
+
+        return [
+            ...$this->mixer->meters(),
+            'running' => false,
+            'blocks_processed' => 0,
+            'underruns' => 0,
+            'feedback_blocked' => 0,
+            'provenance' => $this->driver->provenance()->value,
+        ];
     }
 
     /**
@@ -687,6 +786,48 @@ final class AudioServer
     private function handleRead(Frame $frame, string $peerId, NetworkScope $networkScope): Frame
     {
         $deviceId = (string) ($frame->header['device_id'] ?? '');
+        if (str_starts_with($deviceId, 'bus:')) {
+            $busId = substr($deviceId, 4);
+            $bus = $this->mixer->getBus($busId);
+            if ($bus === null) {
+                return new Frame(['error' => "Unknown audio bus '{$busId}'."]);
+            }
+
+            $frameCount = max(1, min(16_384, (int) ($frame->header['frame_count'] ?? 480)));
+            $sampleRate = max(8_000, min(384_000, (int) ($frame->header['sample_rate_hz'] ?? $this->mixer->sampleRateHz())));
+            $channels = max(1, min(16, (int) ($frame->header['channels'] ?? 2)));
+            $codec = AudioSampleFormat::tryFrom((string) ($frame->header['codec'] ?? 'ima_adpcm')) ?? AudioSampleFormat::ImaAdpcm;
+            $bitrateKbps = isset($frame->header['bitrate_kbps'])
+                ? max(8, (int) $frame->header['bitrate_kbps'])
+                : self::estimateBitrateKbps($codec, $sampleRate, $channels);
+            $deviceKind = $bus->role === AudioChannelRole::NetworkBus ? 'network_stream' : 'virtual_output';
+
+            $err = $this->authorize($peerId, CapabilityScope::AudioRead, $networkScope, [
+                'audio_device_id' => $deviceId,
+                'audio_device_kind' => $deviceKind,
+                'audio_bitrate_kbps' => $bitrateKbps,
+            ]);
+            if ($err !== null) {
+                return $err;
+            }
+
+            $pcm16 = $this->driver instanceof NativeAudioBridgeDriver
+                ? $this->driver->readBusPcm($busId, $frameCount, $sampleRate, $channels)
+                : str_repeat("\x00", $frameCount * $channels * 2);
+            $payload = $this->encodeS16leToCodec($codec, $pcm16, $channels);
+
+            return new Frame([
+                'ok' => true,
+                'device_id' => $deviceId,
+                'codec' => $codec->value,
+                'sample_rate_hz' => $sampleRate,
+                'channels' => $channels,
+                'frame_count' => $frameCount,
+                'bitrate_kbps' => $bitrateKbps,
+                'payload_bytes' => strlen($payload),
+            ], $payload);
+        }
+
         $device = $this->findDevice($deviceId);
         if ($device === null) {
             return new Frame(['error' => "Unknown audio device '{$deviceId}'."]);
@@ -765,6 +906,9 @@ final class AudioServer
             return $err;
         }
         $this->panicTriggers++;
+        if ($this->driver instanceof NativeAudioBridgeDriver) {
+            $this->driver->panicMuteNative();
+        }
         $this->mixer->panicMuteAll();
         if ($this->recorder !== null && $this->recorder->isActive()) {
             $this->recorder->stop();
