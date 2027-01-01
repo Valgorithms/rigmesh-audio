@@ -1042,8 +1042,8 @@ private:
             const auto nowStart = std::chrono::steady_clock::now();
             nextTick += blockDuration;
 
-            const auto stripBindings = mixer_.snapshotStripBindings();
-            const auto busBindings = mixer_.snapshotBusBindings();
+            const auto stripBindings = mixer_.snapshotActiveStripBindings();
+            const auto busBindings = mixer_.snapshotActiveBusBindings();
 
             std::set<std::string> activeStreamKeys;
             for (const auto& [_, devId] : stripBindings) {

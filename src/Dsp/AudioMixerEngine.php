@@ -477,6 +477,9 @@ final class AudioMixerEngine
                 if ($this->buses[$busId]->mixMinusExcludeStripId === $stripId) {
                     continue;
                 }
+                if (self::isFeedbackLoopRoute($strip->sourceDeviceId, $this->buses[$busId])) {
+                    continue;
+                }
                 $sendLin = PcmMath::dbToLinear($route->sendGainDb);
                 if ($sendLin <= 0.0) {
                     continue;
@@ -724,9 +727,11 @@ final class AudioMixerEngine
     public function autoBindHardwareDefaults(array $devices): array
     {
         $validIds = [];
+        $deviceById = [];
         foreach ($devices as $device) {
             if ($device->deviceId !== '') {
                 $validIds[$device->deviceId] = true;
+                $deviceById[$device->deviceId] = $device;
             }
         }
 
@@ -755,12 +760,40 @@ final class AudioMixerEngine
         $updatedStrips = [];
         $updatedBuses = [];
 
-        $assignStrip = function (string $channelId, ?string $deviceId) use (&$updatedStrips): void {
+        $disableHardwareMonitorSends = function (string $channelId): void {
+            foreach ($this->buses as $busId => $bus) {
+                if ($bus->role !== AudioChannelRole::HardwareBus) {
+                    continue;
+                }
+                $existing = $this->routes[$channelId][$busId] ?? null;
+                if ($existing !== null && $existing->enabled) {
+                    $this->routes[$channelId][$busId] = new AudioRouteEntry(
+                        stripId: $channelId,
+                        busId: $busId,
+                        enabled: false,
+                        sendGainDb: $existing->sendGainDb,
+                        preFader: $existing->preFader,
+                    );
+                }
+            }
+        };
+
+        $assignStrip = function (string $channelId, ?string $deviceId) use (&$updatedStrips, $deviceById, $disableHardwareMonitorSends): void {
             $strip = $this->strips[$channelId] ?? null;
             if ($strip === null || $strip->sourceDeviceId === $deviceId) {
                 return;
             }
             $this->strips[$channelId] = $strip->withUpdates(['source_device_id' => $deviceId]);
+            if ($deviceId !== null && isset($deviceById[$deviceId])) {
+                $bound = $deviceById[$deviceId];
+                $bDir = strtolower($bound->direction);
+                $bKind = strtolower($bound->kind);
+                if ($bDir === 'loopback' || $bKind === 'loopback' || $bKind === 'app_loopback') {
+                    // Loopback/process-loopback sources are already audible on the host's hardware output;
+                    // disable A1..A3 hardware monitoring sends by default so auto-bind never mirrors local audio.
+                    $disableHardwareMonitorSends($channelId);
+                }
+            }
             $updatedStrips[] = $channelId;
         };
 
@@ -946,6 +979,24 @@ final class AudioMixerEngine
             'updated_strips' => $updatedStrips,
             'updated_buses' => $updatedBuses,
         ];
+    }
+
+    private static function isFeedbackLoopRoute(?string $stripSourceId, AudioBusState $bus): bool
+    {
+        if ($stripSourceId === null || $stripSourceId === '' || $bus->outputDeviceId === null || $bus->outputDeviceId === '') {
+            return false;
+        }
+        if (!str_starts_with($bus->outputDeviceId, 'wasapi:render:')) {
+            return false;
+        }
+        if ($bus->role === AudioChannelRole::HardwareBus && str_starts_with($stripSourceId, 'wasapi:app:')) {
+            return true;
+        }
+        if (str_starts_with($stripSourceId, 'wasapi:loopback:')) {
+            return substr($stripSourceId, strlen('wasapi:loopback:')) === substr($bus->outputDeviceId, strlen('wasapi:render:'));
+        }
+
+        return false;
     }
 
     private static function isVirtualForHardware(AudioDeviceDescriptor $device): bool

@@ -72,8 +72,12 @@ final class AudioServer
     /** @var (callable(string): void)|null */
     private $onPanic;
 
+    /** @var (callable(): void)|null */
+    private $onStateChange;
+
     /**
      * @param (callable(string): void)|null $onPanic invoked with triggering peerId on panic mute
+     * @param (callable(): void)|null $onStateChange invoked whenever mixer state mutates via handleFrame()
      */
     public function __construct(
         public readonly AudioDriverInterface $driver,
@@ -85,8 +89,10 @@ final class AudioServer
         private readonly string $localPeerId = 'local',
         private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
         ?callable $onPanic = null,
+        ?callable $onStateChange = null,
     ) {
         $this->onPanic = $onPanic;
+        $this->onStateChange = $onStateChange;
     }
 
     public function listenTcp(DeviceIdentity $identity, string $uri = '127.0.0.1:0', ?LoopInterface $loop = null): string
@@ -277,9 +283,8 @@ final class AudioServer
                 'audio_panic_mute' => $this->handlePanicMute($peer->peerId, $networkScope),
                 default => new Frame(['error' => "unsupported audio op: {$op}"]),
             };
-            if (
-                ($response->header['ok'] ?? false) === true
-                && in_array($op, [
+            if (($response->header['ok'] ?? false) === true) {
+                if (in_array($op, [
                     'audio_strip_set',
                     'audio_bus_set',
                     'audio_route_set',
@@ -287,9 +292,14 @@ final class AudioServer
                     'audio_scene_load',
                     'audio_channel_create',
                     'audio_channel_delete',
-                ], true)
-            ) {
-                $this->syncNativeEngine();
+                ], true)) {
+                    $this->syncNativeEngine();
+                    if ($this->onStateChange !== null) {
+                        ($this->onStateChange)();
+                    }
+                } elseif ($op === 'audio_panic_mute' && $this->onStateChange !== null) {
+                    ($this->onStateChange)();
+                }
             }
 
             return $response;

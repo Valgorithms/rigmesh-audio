@@ -692,12 +692,69 @@ void testRealtimeMixerDspRoutingAndGuards() {
     const StereoMeterSnapshot lowOut = measureInterleavedStereoFloat(outputs["PRE"].data(), kFrames);
     CHECK((lowIn.rmsDb - lowOut.rmsDb) > 20.0);
 
-    // Panic mute immediately silences outputs
+    // Panic mute immediately silences outputs and releases active hardware bindings
     mixer.panicMute();
     CHECK(mixer.isMasterMuted());
+    CHECK(mixer.snapshotActiveStripBindings().empty());
+    CHECK(mixer.snapshotActiveBusBindings().empty());
     mixer.processStereoBlock(inputs, kFrames, outputs);
     const StereoMeterSnapshot mPanic = measureInterleavedStereoFloat(outputs["PRE"].data(), kFrames);
     CHECK(mPanic.peakDb == kMinDb);
+
+    // 4. App process-loopback is blocked on hardware_bus outputs (no local speaker mirroring)
+    //    while passing cleanly to virtual_bus outputs, and muted strips/buses release active bindings.
+    MixerConfig appCfg;
+    StripConfig sApp{};
+    sApp.channelId = "VIRT1";
+    sApp.role = "virtual_input";
+    sApp.sourceDeviceId = "wasapi:app:4242";
+
+    BusConfig bHw{};
+    bHw.busId = "A1";
+    bHw.role = "hardware_bus";
+    bHw.outputDeviceId = "wasapi:render:{ep-main}";
+    bHw.limiterEnabled = false;
+
+    BusConfig bHw2{};
+    bHw2.busId = "A2";
+    bHw2.role = "hardware_bus";
+    bHw2.outputDeviceId = "wasapi:render:{ep-secondary}";
+    bHw2.muted = true;
+    bHw2.limiterEnabled = false;
+
+    BusConfig bVirt{};
+    bVirt.busId = "B1";
+    bVirt.role = "virtual_bus";
+    bVirt.outputDeviceId = "wasapi:render:{vb-cable}";
+    bVirt.limiterEnabled = false;
+
+    appCfg.strips = {sApp};
+    appCfg.buses = {bHw, bHw2, bVirt};
+    appCfg.routes = {
+        {"VIRT1", "A1", true, 0.0, false},
+        {"VIRT1", "A2", true, 0.0, false},
+        {"VIRT1", "B1", true, 0.0, false},
+    };
+    RealtimeAudioMixer appMixer;
+    appMixer.applyConfig(appCfg);
+
+    const auto activeBuses = appMixer.snapshotActiveBusBindings();
+    CHECK(activeBuses.count("A1") == 1);
+    CHECK(activeBuses.count("A2") == 0); // muted bus omitted from active WASAPI streams
+    CHECK(activeBuses.count("B1") == 1);
+    CHECK(appMixer.snapshotActiveStripBindings().count("VIRT1") == 1); // active via B1
+
+    inputs.clear();
+    inputs["VIRT1"] = sine;
+    appMixer.processStereoBlock(inputs, kFrames, outputs);
+    CHECK(appMixer.feedbackBlocked() == 2); // A1 and A2 both blocked
+    CHECK(measureInterleavedStereoFloat(outputs["A1"].data(), kFrames).peakDb == kMinDb);
+    CHECK(measureInterleavedStereoFloat(outputs["B1"].data(), kFrames).peakDb > -20.0);
+
+    // Muting B1 leaves VIRT1 with zero audible non-feedback routes, releasing VIRT1 capture too
+    appCfg.buses[2].muted = true;
+    appMixer.applyConfig(appCfg);
+    CHECK(appMixer.snapshotActiveStripBindings().empty());
 }
 
 } // namespace

@@ -1572,8 +1572,8 @@ private:
             const auto nowStart = std::chrono::steady_clock::now();
             nextTick += blockDuration;
 
-            const auto stripBindings = mixer_.snapshotStripBindings();
-            const auto busBindings = mixer_.snapshotBusBindings();
+            const auto stripBindings = mixer_.snapshotActiveStripBindings();
+            const auto busBindings = mixer_.snapshotActiveBusBindings();
 
             std::set<std::string> activeStreamKeys;
             std::set<std::string> activeAppKeys;
@@ -1720,7 +1720,10 @@ private:
                         }
                     }
                     if (it != localStreams.end()) {
-                        it->second->writeFramesNonBlocking(s16Buf.data(), blockFrames, kAudioChannels);
+                        if (!it->second->writeFramesNonBlocking(s16Buf.data(), blockFrames, kAudioChannels)) {
+                            localStreams.erase(it);
+                            retryAfter[dstDevId] = nowStart + std::chrono::seconds(2);
+                        }
                     }
                 } else {
                     auto ring = findDeviceRing(dstDevId);

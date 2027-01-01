@@ -538,15 +538,27 @@ inline void updateMeterBallistics(
     state.clipping = instant.clipping;
 }
 
-inline bool isFeedbackLoopPair(std::string_view stripSourceId, std::string_view busOutputId) {
+inline bool isFeedbackLoopPair(
+    std::string_view stripSourceId,
+    std::string_view busOutputId,
+    std::string_view busRole = {}
+) {
     constexpr std::string_view kLoopbackPrefix = "wasapi:loopback:";
+    constexpr std::string_view kAppLoopbackPrefix = "wasapi:app:";
     constexpr std::string_view kRenderPrefix = "wasapi:render:";
-    if (stripSourceId.size() <= kLoopbackPrefix.size() ||
-        busOutputId.size() <= kRenderPrefix.size()) {
+    if (busOutputId.size() <= kRenderPrefix.size() ||
+        busOutputId.substr(0, kRenderPrefix.size()) != kRenderPrefix) {
         return false;
     }
-    if (stripSourceId.substr(0, kLoopbackPrefix.size()) != kLoopbackPrefix ||
-        busOutputId.substr(0, kRenderPrefix.size()) != kRenderPrefix) {
+    // Process-loopback captures an app that is already audible on Windows' physical render endpoint;
+    // routing it to a local hardware monitor/speaker bus always duplicates/mirrors local audio.
+    if (busRole == "hardware_bus" &&
+        stripSourceId.size() > kAppLoopbackPrefix.size() &&
+        stripSourceId.substr(0, kAppLoopbackPrefix.size()) == kAppLoopbackPrefix) {
+        return true;
+    }
+    if (stripSourceId.size() <= kLoopbackPrefix.size() ||
+        stripSourceId.substr(0, kLoopbackPrefix.size()) != kLoopbackPrefix) {
         return false;
     }
     return stripSourceId.substr(kLoopbackPrefix.size()) == busOutputId.substr(kRenderPrefix.size());
@@ -1002,7 +1014,7 @@ public:
                 if (!bus.mixMinusExcludeStripId.empty() && bus.mixMinusExcludeStripId == stripId) {
                     continue;
                 }
-                if (detail::isFeedbackLoopPair(strip.sourceDeviceId, bus.outputDeviceId)) {
+                if (detail::isFeedbackLoopPair(strip.sourceDeviceId, bus.outputDeviceId, bus.role)) {
                     feedbackBlocked_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -1110,6 +1122,94 @@ public:
         std::map<std::string, std::string> out;
         for (const auto& [id, b] : buses_) {
             out.emplace(id, b.outputDeviceId);
+        }
+        return out;
+    }
+
+    std::map<std::string, std::string> snapshotActiveStripBindings() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::map<std::string, std::string> out;
+        if (masterMuted_.load(std::memory_order_acquire)) {
+            return out;
+        }
+        bool anyStripSolo = false;
+        for (const auto& [_, strip] : strips_) {
+            if (strip.solo) {
+                anyStripSolo = true;
+                break;
+            }
+        }
+        bool anyBusSolo = false;
+        for (const auto& [_, bus] : buses_) {
+            if (bus.solo) {
+                anyBusSolo = true;
+                break;
+            }
+        }
+        std::set<std::string> audibleBuses;
+        for (const auto& [busId, bus] : buses_) {
+            if (!bus.muted && (!anyBusSolo || bus.solo)) {
+                audibleBuses.insert(busId);
+            }
+        }
+        if (audibleBuses.empty()) {
+            return out;
+        }
+        for (const auto& [stripId, strip] : strips_) {
+            if (strip.sourceDeviceId.empty() || strip.muted || (anyStripSolo && !strip.solo)) {
+                continue;
+            }
+            auto routeStripIt = routes_.find(stripId);
+            if (routeStripIt == routes_.end()) {
+                continue;
+            }
+            bool hasAudibleRoute = false;
+            for (const auto& [busId, route] : routeStripIt->second) {
+                if (!route.enabled || audibleBuses.count(busId) == 0) {
+                    continue;
+                }
+                auto busIt = buses_.find(busId);
+                if (busIt == buses_.end()) {
+                    continue;
+                }
+                const BusConfig& bus = busIt->second;
+                if (!bus.mixMinusExcludeStripId.empty() && bus.mixMinusExcludeStripId == stripId) {
+                    continue;
+                }
+                if (detail::isFeedbackLoopPair(strip.sourceDeviceId, bus.outputDeviceId, bus.role)) {
+                    continue;
+                }
+                if (dbToLinear(route.sendGainDb) <= 0.0) {
+                    continue;
+                }
+                hasAudibleRoute = true;
+                break;
+            }
+            if (hasAudibleRoute) {
+                out.emplace(stripId, strip.sourceDeviceId);
+            }
+        }
+        return out;
+    }
+
+    std::map<std::string, std::string> snapshotActiveBusBindings() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::map<std::string, std::string> out;
+        if (masterMuted_.load(std::memory_order_acquire)) {
+            return out;
+        }
+        bool anyBusSolo = false;
+        for (const auto& [_, bus] : buses_) {
+            if (bus.solo) {
+                anyBusSolo = true;
+                break;
+            }
+        }
+        for (const auto& [id, bus] : buses_) {
+            if (bus.outputDeviceId.empty() || bus.muted || (anyBusSolo && !bus.solo)) {
+                continue;
+            }
+            out.emplace(id, bus.outputDeviceId);
         }
         return out;
     }
