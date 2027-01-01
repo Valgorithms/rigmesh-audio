@@ -86,6 +86,21 @@ final class AutoBindAndLiveEngineTest extends TestCase
         self::assertContains('B3', $result['updated_buses']);
         self::assertContains('N1', $result['updated_buses']);
 
+        // App loopback strips (VIRT1, VIRT2) must NOT monitor back out A1..A3 hardware buses,
+        // while virtual cable inputs (VIRT3) preserve their A1 monitor route and B1/B3 sends stay active.
+        $snap = $mixer->exportSnapshot();
+        $routeIndex = [];
+        foreach ($snap['matrix'] as $r) {
+            $routeIndex[$r['strip_id'] . '->' . $r['bus_id']] = $r['enabled'];
+        }
+        self::assertFalse($routeIndex['VIRT1->A1'] ?? true);
+        self::assertFalse($routeIndex['VIRT1->A2'] ?? true);
+        self::assertTrue($routeIndex['VIRT1->B1'] ?? false);
+        self::assertTrue($routeIndex['VIRT1->B3'] ?? false);
+        self::assertFalse($routeIndex['VIRT2->A1'] ?? true);
+        self::assertTrue($routeIndex['VIRT2->B1'] ?? false);
+        self::assertTrue($routeIndex['VIRT3->A1'] ?? false);
+
         // Calling again with the same devices is a no-op.
         $second = $mixer->autoBindHardwareDefaults($devices);
         self::assertSame([], $second['updated_strips']);
